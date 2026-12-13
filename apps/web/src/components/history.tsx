@@ -1,6 +1,6 @@
 import { Dialog } from '@base-ui/react/dialog';
 import { useCallback, useEffect, useState } from 'react';
-import { Download, Upload, X, Trash2 } from 'lucide-react';
+import { Download, Upload, X, Trash2, Images } from 'lucide-react';
 import {
   deleteArtwork,
   downloadBlob,
@@ -90,7 +90,13 @@ export function History({
               {error}
             </p>
           )}
-          {!items.length && <p className="history-empty">生成的图片会出现在这里。</p>}
+          {!items.length && (
+            <div className="history-empty">
+              <Images size={30} strokeWidth={1.5} />
+              <p>还没有作品</p>
+              <span>生成的图片会自动保存在这里。</span>
+            </div>
+          )}
           <div className="history-grid">
             {items.map((item) => (
               <article key={item.id} className="history-item">
@@ -119,6 +125,7 @@ export function History({
                     }
                   />
                   <span>{new Date(item.createdAt).toLocaleDateString('zh-CN')}</span>
+                  <span>{item.format.toUpperCase()}</span>
                   <Button
                     variant="ghost"
                     size="icon"

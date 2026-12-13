@@ -58,6 +58,20 @@ describe('API boundary', () => {
     expect(a.reserve).not.toHaveBeenCalled();
   });
 
+  it('rejects a retired model from a stale client before archiving or calling upstream', async () => {
+    const body = form();
+    const payload = JSON.parse(body.get('payload') as string);
+    payload.settings.model = 'chatgpt-image-latest';
+    body.set('payload', JSON.stringify(payload));
+    const fetcher = upstream();
+    const a = archive();
+    const response = await handleApi(request(body), env, { fetcher, archive: a });
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain('模型');
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(a.reserve).not.toHaveBeenCalled();
+  });
+
   const gatewayEnv = {
     ...env,
     AI_GATEWAY_ACCOUNT_ID: 'a'.repeat(32),

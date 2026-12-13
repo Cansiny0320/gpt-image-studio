@@ -1,12 +1,19 @@
-import { createContext, useContext, type ReactNode } from 'react';
+import { createContext, useContext, useId, useState, type ReactNode } from 'react';
 import { Select as BaseSelect } from '@base-ui/react/select';
-import { MAX_IMAGES_PER_REQUEST, withoutIntermediatePreviews } from '../lib/contract';
+import { defaultSettings, MAX_IMAGES_PER_REQUEST, withoutIntermediatePreviews } from '../lib/contract';
 import type { Settings } from '../lib/contract';
-import { capabilities, models, standardSizes, type ImageModel } from '../lib/models';
+import { capabilities, isActiveModel, models, standardSizes, type ImageModel } from '../lib/models';
 import { LocalImage } from './image';
-import { X, Plus, SlidersHorizontal, ChevronDown, Check } from 'lucide-react';
+import { X, ImagePlus, SlidersHorizontal, ChevronDown, Check, Box, Maximize, Ratio } from 'lucide-react';
 import { Button } from './ui/button';
 
+const sizeLabels: Record<string, string> = {
+  auto: '自动',
+  '1024x1024': '1:1',
+  '1536x1024': '3:2',
+  '1024x1536': '2:3',
+  custom: '自定义',
+};
 const FieldLabel = createContext('');
 const ControlsDisabled = createContext(false);
 
@@ -25,11 +32,13 @@ export function Select({
   onChange,
   values,
   label,
+  icon,
 }: {
   value: string;
   onChange: (value: string) => void;
   values: readonly string[];
   label?: Record<string, string>;
+  icon?: ReactNode;
 }) {
   const accessibleLabel = useContext(FieldLabel);
   const disabled = useContext(ControlsDisabled);
@@ -43,7 +52,8 @@ export function Select({
       }}
     >
       <BaseSelect.Trigger className="select-trigger" aria-label={accessibleLabel}>
-        <BaseSelect.Value />
+        {icon}
+        <BaseSelect.Value className="select-value" />
         <BaseSelect.Icon>
           <ChevronDown size={14} />
         </BaseSelect.Icon>
@@ -70,8 +80,9 @@ export function Select({
 
 export function normalizeSettings(s: Settings): Settings {
   const result = withoutIntermediatePreviews(s);
+  if (!isActiveModel(result.model)) result.model = defaultSettings.model;
   result.n = Math.min(result.n, MAX_IMAGES_PER_REQUEST);
-  const caps = capabilities(s.model);
+  const caps = capabilities(result.model);
   if (!caps.advanced) {
     delete result.complexity;
     if (['xhigh', 'max'].includes(result.quality)) result.quality = 'auto';
@@ -137,6 +148,8 @@ export function Controls({
   markup?: File;
   setMarkup: (file?: File) => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
+  const settingsId = useId();
   const update = (patch: Partial<Settings>) => {
     const next = applySettingsPatch(s, patch);
     const guides = compatibleGuides(next, { mask, markup });
@@ -179,8 +192,9 @@ export function Controls({
             ))}
             {files.length < 16 && (
               <label className="add-reference">
-                <Plus size={20} />
+                <ImagePlus size={19} />
                 <span>上传图片</span>
+                {!files.length && <small>PNG、JPEG 或 WebP · 单张 ≤ 10 MB</small>}
                 <input
                   className="sr-only"
                   type="file"
@@ -196,43 +210,63 @@ export function Controls({
           </div>
         </div>
       )}
-      <div className="control-grid">
+      <div className="model-field">
         <Field label="模型">
-          <Select value={s.model} values={models} onChange={(v) => update({ model: v as ImageModel })} />
+          <Select
+            value={s.model}
+            icon={<Box size={17} />}
+            values={models}
+            onChange={(v) => update({ model: v as ImageModel })}
+          />
         </Field>
-        <div className="field-pair">
-          <Field label="画幅">
-            <Select
-              value={custom ? 'custom' : s.size}
-              values={[...sizeValues, ...(caps.customSize ? ['custom'] : [])]}
-              label={{
-                auto: '自动',
-                '1024x1024': '方形 · 1:1',
-                '1536x1024': '横向 · 3:2',
-                '1024x1536': '纵向 · 2:3',
-                custom: '自定义尺寸',
-              }}
-              onChange={(v) =>
-                update({ size: v === 'custom' ? (s.output_format === 'gif' ? '512x512' : '1536x864') : v })
-              }
-            />
-          </Field>
-          <Field label="质量">
-            <Select
-              value={s.quality}
-              values={['auto', 'low', 'medium', 'high', ...(caps.advanced ? ['xhigh', 'max'] : [])]}
-              label={{
-                auto: '自动',
-                low: '低',
-                medium: '中',
-                high: '高',
-                xhigh: '超高',
-                max: '最高',
-              }}
-              onChange={(v) => update({ quality: v as Settings['quality'] })}
-            />
-          </Field>
-        </div>
+      </div>
+      <button
+        className="settings-toggle"
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={settingsId}
+        onClick={() => setExpanded((open) => !open)}
+      >
+        <SlidersHorizontal size={16} />
+        画面设置
+        <span>
+          {sizeLabels[s.size] ?? s.size.replace('x', '×')} · {s.output_format.toUpperCase()} · {s.n} 张
+        </span>
+        <ChevronDown size={16} />
+      </button>
+      <div className="control-grid" id={settingsId}>
+        <fieldset className="aspect-field">
+          <legend>画幅</legend>
+          <span className="dimension">{s.size === 'auto' ? '自动尺寸' : s.size.replace('x', ' × ')}</span>
+          <div className="aspect-options">
+            {[...sizeValues, ...(caps.customSize ? ['custom'] : [])].map((size) => {
+              const selected = size === 'custom' ? custom : size === s.size;
+              const label = sizeLabels[size];
+              return (
+                <button
+                  type="button"
+                  key={size}
+                  aria-pressed={selected}
+                  onClick={() => {
+                    if (!selected)
+                      update({
+                        size: size === 'custom' ? (s.output_format === 'gif' ? '512x512' : '1536x864') : size,
+                      });
+                  }}
+                >
+                  {size === 'auto' ? (
+                    <Maximize size={16} />
+                  ) : size === 'custom' ? (
+                    <Ratio size={17} />
+                  ) : (
+                    <span className="ratio-shape" data-ratio={label} />
+                  )}
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </fieldset>
         {custom && (
           <div className="field-pair">
             <Field label="宽度（px）">
@@ -254,13 +288,12 @@ export function Controls({
           </div>
         )}
         <div className="field-pair">
-          <Field label="图片数量">
+          <Field label="质量">
             <Select
-              value={String(s.n)}
-              values={Array.from({ length: s.output_format === 'svg' ? 1 : MAX_IMAGES_PER_REQUEST }, (_, i) =>
-                String(i + 1),
-              )}
-              onChange={(value) => update({ n: Number(value) })}
+              value={s.quality}
+              values={['auto', 'low', 'medium', 'high', ...(caps.advanced ? ['xhigh', 'max'] : [])]}
+              label={{ auto: '自动', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高' }}
+              onChange={(v) => update({ quality: v as Settings['quality'] })}
             />
           </Field>
           <Field label="格式">
@@ -272,176 +305,189 @@ export function Controls({
             />
           </Field>
         </div>
-      </div>
-      <details className="advanced">
-        <summary>
-          <SlidersHorizontal size={15} />
-          高级设置
-        </summary>
-        <div className="advanced-body">
-          <Field label="背景">
-            <Select
-              value={s.background}
-              values={[
-                'auto',
-                'opaque',
-                ...(['png', 'webp'].includes(s.output_format) ? ['transparent'] : []),
-              ]}
-              label={{ auto: '自动', opaque: '不透明', transparent: '透明' }}
-              onChange={(v) => update({ background: v as Settings['background'] })}
-            />
-          </Field>
-          {['jpeg', 'webp'].includes(s.output_format) && (
-            <Field label={`输出压缩质量 · ${s.output_compression ?? 100}%`}>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={s.output_compression ?? 100}
-                onChange={(e) => update({ output_compression: Number(e.target.value) })}
-              />
-            </Field>
-          )}
-          {caps.advanced && (
-            <Field label="构图复杂度">
-              <Select
-                value={s.complexity ?? 'default'}
-                values={['default', 'low', 'medium', 'high']}
-                label={{ default: '模型默认', low: '低', medium: '中', high: '高' }}
-                onChange={(v) =>
-                  update({
-                    complexity: v === 'default' ? undefined : (v as Settings['complexity']),
-                  })
-                }
-              />
-            </Field>
-          )}
-          <Field label="内容审核">
-            <Select
-              value={s.moderation}
-              values={['auto', 'low']}
-              label={{ auto: '标准', low: '较宽松' }}
-              onChange={(v) => update({ moderation: v as Settings['moderation'] })}
-            />
-          </Field>
-          {s.output_format === 'gif' && (
-            <div className="field-pair">
-              <Field label="帧数">
-                <input
-                  type="number"
-                  min={2}
-                  max={16}
-                  value={s.frame_count ?? 9}
-                  onChange={(e) => update({ frame_count: Number(e.target.value) })}
-                />
-              </Field>
-              <Field label="每帧时长（ms）">
-                <input
-                  type="number"
-                  min={20}
-                  max={2000}
-                  step={10}
-                  value={s.frame_duration_ms ?? 200}
-                  onChange={(e) => update({ frame_duration_ms: Number(e.target.value) })}
-                />
-              </Field>
+        {s.output_format !== 'svg' && (
+          <fieldset className="quantity-field">
+            <legend>图片数量</legend>
+            <div className="quantity-options">
+              {Array.from({ length: MAX_IMAGES_PER_REQUEST }, (_, i) => i + 1).map((n) => (
+                <button type="button" key={n} aria-pressed={s.n === n} onClick={() => update({ n })}>
+                  {n} 张
+                </button>
+              ))}
             </div>
-          )}
-          {s.output_format === 'svg' && (
-            <>
-              <Field label="SVG 作者模型（可选）">
+          </fieldset>
+        )}
+        <details className="advanced">
+          <summary>
+            <SlidersHorizontal size={15} />
+            高级设置
+            <ChevronDown size={16} />
+          </summary>
+          <div className="advanced-body">
+            <Field label="背景">
+              <Select
+                value={s.background}
+                values={[
+                  'auto',
+                  'opaque',
+                  ...(['png', 'webp'].includes(s.output_format) ? ['transparent'] : []),
+                ]}
+                label={{ auto: '自动', opaque: '不透明', transparent: '透明' }}
+                onChange={(v) => update({ background: v as Settings['background'] })}
+              />
+            </Field>
+            {['jpeg', 'webp'].includes(s.output_format) && (
+              <Field label={`输出压缩质量 · ${s.output_compression ?? 100}%`}>
                 <input
-                  value={s.svg?.model ?? ''}
-                  placeholder="使用默认模型"
-                  onChange={(e) =>
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={s.output_compression ?? 100}
+                  onChange={(e) => update({ output_compression: Number(e.target.value) })}
+                />
+              </Field>
+            )}
+            {caps.advanced && (
+              <Field label="构图复杂度">
+                <Select
+                  value={s.complexity ?? 'default'}
+                  values={['default', 'low', 'medium', 'high']}
+                  label={{ default: '模型默认', low: '低', medium: '中', high: '高' }}
+                  onChange={(v) =>
                     update({
-                      svg: e.target.value ? { ...s.svg, model: e.target.value } : undefined,
+                      complexity: v === 'default' ? undefined : (v as Settings['complexity']),
                     })
                   }
                 />
               </Field>
-              {s.svg && (
-                <Field label="SVG 推理强度">
-                  <Select
-                    value={s.svg.reasoning?.effort ?? 'default'}
-                    values={['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']}
-                    label={{ default: '模型默认' }}
-                    onChange={(v) =>
+            )}
+            <Field label="内容审核">
+              <Select
+                value={s.moderation}
+                values={['auto', 'low']}
+                label={{ auto: '标准', low: '较宽松' }}
+                onChange={(v) => update({ moderation: v as Settings['moderation'] })}
+              />
+            </Field>
+            {s.output_format === 'gif' && (
+              <div className="field-pair">
+                <Field label="帧数">
+                  <input
+                    type="number"
+                    min={2}
+                    max={16}
+                    value={s.frame_count ?? 9}
+                    onChange={(e) => update({ frame_count: Number(e.target.value) })}
+                  />
+                </Field>
+                <Field label="每帧时长（ms）">
+                  <input
+                    type="number"
+                    min={20}
+                    max={2000}
+                    step={10}
+                    value={s.frame_duration_ms ?? 200}
+                    onChange={(e) => update({ frame_duration_ms: Number(e.target.value) })}
+                  />
+                </Field>
+              </div>
+            )}
+            {s.output_format === 'svg' && (
+              <>
+                <Field label="SVG 作者模型（可选）">
+                  <input
+                    value={s.svg?.model ?? ''}
+                    placeholder="使用默认模型"
+                    onChange={(e) =>
                       update({
-                        svg: {
-                          model: s.svg!.model,
-                          reasoning:
-                            v === 'default'
-                              ? undefined
-                              : {
-                                  effort: v as NonNullable<
-                                    NonNullable<Settings['svg']>['reasoning']
-                                  >['effort'],
-                                },
-                        },
+                        svg: e.target.value ? { ...s.svg, model: e.target.value } : undefined,
                       })
                     }
                   />
                 </Field>
-              )}
-            </>
-          )}
-          {s.mode === 'edit' && (
-            <>
-              {caps.fidelity && (
-                <Field label="输入保真度">
-                  <Select
-                    value={s.input_fidelity ?? 'low'}
-                    values={caps.highFidelity ? ['low', 'high'] : ['low']}
-                    label={{ low: '标准', high: '高' }}
-                    onChange={(v) => update({ input_fidelity: v as Settings['input_fidelity'] })}
-                  />
-                </Field>
-              )}
-              {s.output_format !== 'gif' && (
-                <Field label="遮罩 PNG（可选）">
-                  <input
-                    type="file"
-                    accept="image/png"
-                    onChange={(e) => {
-                      setMask(e.target.files?.[0]);
-                      setMarkup(undefined);
-                    }}
-                  />
-                  {mask && (
-                    <span className="file-note">
-                      {mask.name}
-                      <button type="button" onClick={() => setMask(undefined)}>
-                        移除
-                      </button>
-                    </span>
-                  )}
-                </Field>
-              )}
-              {caps.advanced && (
-                <Field label="标注 PNG（可选）">
-                  <input
-                    type="file"
-                    accept="image/png"
-                    onChange={(e) => {
-                      setMarkup(e.target.files?.[0]);
-                      setMask(undefined);
-                    }}
-                  />
-                  {markup && (
-                    <span className="file-note">
-                      {markup.name}
-                      <button type="button" onClick={() => setMarkup(undefined)}>
-                        移除
-                      </button>
-                    </span>
-                  )}
-                </Field>
-              )}
-            </>
-          )}
-        </div>
-      </details>
+                {s.svg && (
+                  <Field label="SVG 推理强度">
+                    <Select
+                      value={s.svg.reasoning?.effort ?? 'default'}
+                      values={['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']}
+                      label={{ default: '模型默认' }}
+                      onChange={(v) =>
+                        update({
+                          svg: {
+                            model: s.svg!.model,
+                            reasoning:
+                              v === 'default'
+                                ? undefined
+                                : {
+                                    effort: v as NonNullable<
+                                      NonNullable<Settings['svg']>['reasoning']
+                                    >['effort'],
+                                  },
+                          },
+                        })
+                      }
+                    />
+                  </Field>
+                )}
+              </>
+            )}
+            {s.mode === 'edit' && (
+              <>
+                {caps.fidelity && (
+                  <Field label="输入保真度">
+                    <Select
+                      value={s.input_fidelity ?? 'low'}
+                      values={caps.highFidelity ? ['low', 'high'] : ['low']}
+                      label={{ low: '标准', high: '高' }}
+                      onChange={(v) => update({ input_fidelity: v as Settings['input_fidelity'] })}
+                    />
+                  </Field>
+                )}
+                {s.output_format !== 'gif' && (
+                  <Field label="遮罩 PNG（可选）">
+                    <input
+                      type="file"
+                      accept="image/png"
+                      onChange={(e) => {
+                        setMask(e.target.files?.[0]);
+                        setMarkup(undefined);
+                      }}
+                    />
+                    {mask && (
+                      <span className="file-note">
+                        {mask.name}
+                        <button type="button" onClick={() => setMask(undefined)}>
+                          移除
+                        </button>
+                      </span>
+                    )}
+                  </Field>
+                )}
+                {caps.advanced && (
+                  <Field label="标注 PNG（可选）">
+                    <input
+                      type="file"
+                      accept="image/png"
+                      onChange={(e) => {
+                        setMarkup(e.target.files?.[0]);
+                        setMask(undefined);
+                      }}
+                    />
+                    {markup && (
+                      <span className="file-note">
+                        {markup.name}
+                        <button type="button" onClick={() => setMarkup(undefined)}>
+                          移除
+                        </button>
+                      </span>
+                    )}
+                  </Field>
+                )}
+              </>
+            )}
+          </div>
+        </details>
+      </div>
     </ControlsDisabled.Provider>
   );
 }

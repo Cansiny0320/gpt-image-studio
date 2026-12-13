@@ -1,11 +1,11 @@
 import { z } from 'zod';
-import { capabilities, formats, models, standardSizes } from './models';
+import { capabilities, formats, historyModels, isActiveModel, standardSizes } from './models';
 
 export const settingsSchema = z
   .strictObject({
     mode: z.enum(['generate', 'edit']),
     prompt: z.string().trim().min(1, '请输入提示词').max(32000, '提示词最多 32,000 字符'),
-    model: z.enum(models),
+    model: z.enum(historyModels),
     size: z.string().max(30),
     quality: z.enum(['auto', 'low', 'medium', 'high', 'xhigh', 'max']),
     n: z.number().int().min(1).max(10),
@@ -84,6 +84,10 @@ export function withoutIntermediatePreviews(settings: Settings): Settings {
 }
 // Keep the historical parameter schema readable for existing ZIP backups.
 export const generationSettingsSchema = settingsSchema
+  .refine((s) => isActiveModel(s.model), {
+    path: ['model'],
+    message: '该模型已停用，请刷新页面后重新选择模型。',
+  })
   .refine((s) => s.n <= MAX_IMAGES_PER_REQUEST, {
     path: ['n'],
     message: '一次最多生成 3 张图片',

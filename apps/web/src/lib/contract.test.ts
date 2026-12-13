@@ -117,6 +117,25 @@ describe('GIF model compatibility', () => {
 });
 
 describe('model transitions', () => {
+  it.each(['gpt-image-1.5', 'gpt-image-1-mini', 'chatgpt-image-latest'] as const)(
+    'keeps %s only in historical settings and switches to the default on reuse',
+    (model) => {
+      const previous = settingsSchema.parse({
+        ...defaultSettings,
+        prompt: 'A cat',
+        model,
+        mode: 'edit',
+        input_fidelity: model === 'gpt-image-1.5' ? 'high' : undefined,
+      });
+      expect(models).not.toContain(model);
+      expect(generationSettingsSchema.safeParse(previous).success).toBe(false);
+      const next = normalizeSettings(previous);
+      expect(next).toMatchObject({ model: defaultSettings.model, mode: 'edit', prompt: 'A cat' });
+      expect(next.input_fidelity).toBeUndefined();
+      expect(generationSettingsSchema.safeParse(next).success).toBe(true);
+      expect(previous.model).toBe(model);
+    },
+  );
   it.each(models)('normalizes advanced settings when switching to %s', (model) => {
     const next = normalizeSettings({
       ...defaultSettings,
@@ -152,7 +171,7 @@ it('removes hidden edit guides when changing modes, models or formats', () => {
     mask: undefined,
     markup: undefined,
   });
-  expect(compatibleGuides({ ...defaultSettings, mode: 'edit', model: 'gpt-image-1.5' }, { markup })).toEqual({
+  expect(compatibleGuides({ ...defaultSettings, mode: 'edit', model: 'gpt-image-2' }, { markup })).toEqual({
     mask: undefined,
     markup: undefined,
   });

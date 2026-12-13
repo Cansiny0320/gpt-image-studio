@@ -21,3 +21,17 @@ it('roundtrips prompt, settings and exact binary without server reads', async ()
 it('rejects an unrelated file instead of partially importing', async () => {
   await expect(decodeBackup(new Blob(['not a zip']))).rejects.toThrow();
 });
+it('preserves a retired edit model and its fidelity in ZIP backups', async () => {
+  const settings = {
+    ...defaultSettings,
+    model: 'gpt-image-1.5',
+    mode: 'edit',
+    input_fidelity: 'high',
+    prompt: 'A glass vase',
+  } as const;
+  const backup = await encodeBackup([
+    { id: 'previous', createdAt: 1, settings, format: 'png', image: new Blob(['image']) },
+  ]);
+  const [restored] = await decodeBackup(backup);
+  expect(restored.settings).toEqual(settings);
+});

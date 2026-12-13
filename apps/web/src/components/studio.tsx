@@ -1,20 +1,24 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import {
-  ArrowUpRight,
+  BookOpen,
+  Heart,
+  Images,
+  PencilLine,
+  RotateCcw,
+  Sparkles,
   Download,
   History as HistoryIcon,
-  ImagePlus,
   LoaderCircle,
   Pencil,
-  Plus,
   Square,
   X,
 } from 'lucide-react';
 import { Button } from './ui/button';
 import { Controls, normalizeSettings, compatibleGuides } from './controls';
 import { History } from './history';
-import { LocalImage } from './image';
+import { ExpandImage, LocalImage } from './image';
+import { Gallery } from './gallery';
 import { useStudio } from '../lib/store';
 import { defaultSettings, generationSettingsSchema, outputEventSchema, type Settings } from '../lib/contract';
 import { client } from '../lib/rpc';
@@ -44,9 +48,22 @@ export function Studio() {
   const [selected, setSelected] = useState<Artwork>();
   const [preview, setPreview] = useState<Blob>();
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [exampleIndex, setExampleIndex] = useState(0);
   const [revision, setRevision] = useState(0);
   const [unsaved, setUnsaved] = useState<Artwork[]>([]);
+  const reference = settings.mode === 'edit' ? files[0] : undefined;
+  const showGallery = !selected && !preview && !busy && !reference;
+  const output = useRef<HTMLElement>(null);
+  const errorAlert = useRef<HTMLDivElement>(null);
+  const focusPrompt = () => document.getElementById('prompt')?.focus();
+  const revealOutput = () => {
+    if (window.matchMedia('(max-width: 800px)').matches)
+      requestAnimationFrame(() => output.current?.scrollIntoView({ block: 'start' }));
+  };
   const controller = useRef<AbortController | null>(null);
+  useEffect(() => {
+    if (error) errorAlert.current?.scrollIntoView({ block: 'nearest' });
+  }, [error]);
   useEffect(() => {
     void client
       .config()
@@ -113,6 +130,7 @@ export function Studio() {
     setPreview(undefined);
     setElapsed(0);
     setBusy(true);
+    revealOutput();
     const form = new FormData();
     form.set('payload', JSON.stringify({ settings: snapshot, requestId: crypto.randomUUID() }));
     if (snapshot.mode === 'edit') {
@@ -182,7 +200,7 @@ export function Studio() {
     setFiles([new File([art.image], `reference.${art.format}`, { type: art.image.type })]);
     setMask(undefined);
     setMarkup(undefined);
-    document.getElementById('prompt')?.focus();
+    focusPrompt();
   };
   const startNew = () => {
     if (busy) return;
@@ -191,6 +209,7 @@ export function Studio() {
       return;
     }
     restore({ ...defaultSettings });
+    setExampleIndex(0);
     setFiles([]);
     setMask(undefined);
     setMarkup(undefined);
@@ -199,43 +218,72 @@ export function Studio() {
     setPreview(undefined);
     setError('');
     setNotice('');
-    document.getElementById('prompt')?.focus();
+    focusPrompt();
   };
   return (
     <div className="app-shell">
       <header className="app-header">
         <div className="header-brand">
-          <div className="brand-links">
-            <h1>
-              <Link to="/" className="wordmark">
-                Image Studio<span>GPT</span>
-              </Link>
-            </h1>
-            <a
-              href={githubRepository}
-              target="_blank"
-              rel="noreferrer"
-              aria-label="GitHub 仓库"
-              title="GitHub 仓库"
-              className="github-link"
-            >
-              <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20" aria-hidden="true">
-                <path d="M12 .75a11.25 11.25 0 0 0-3.558 21.923c.563.105.77-.244.77-.542 0-.267-.01-.975-.015-1.914-3.13.68-3.79-1.509-3.79-1.509-.512-1.3-1.25-1.646-1.25-1.646-1.022-.699.077-.685.077-.685 1.13.08 1.725 1.16 1.725 1.16 1.005 1.723 2.636 1.225 3.278.937.103-.728.393-1.225.715-1.507-2.499-.284-5.126-1.25-5.126-5.563 0-1.229.44-2.233 1.16-3.02-.116-.284-.503-1.429.11-2.978 0 0 .945-.302 3.094 1.154A10.79 10.79 0 0 1 12 6.191a10.8 10.8 0 0 1 2.818.379c2.148-1.456 3.091-1.154 3.091-1.154.615 1.549.228 2.694.112 2.978.722.787 1.159 1.791 1.159 3.02 0 4.324-2.631 5.276-5.138 5.555.404.349.765 1.039.765 2.094 0 1.512-.014 2.732-.014 3.103 0 .301.203.653.774.542A11.25 11.25 0 0 0 12 .75Z" />
+          <h1>
+            <Link to="/" className="wordmark">
+              <svg className="brand-mark" viewBox="0 0 40 40" width="36" height="36" aria-hidden="true">
+                <rect
+                  x="3"
+                  y="5"
+                  width="29"
+                  height="29"
+                  rx="8"
+                  transform="rotate(-13 17.5 19.5)"
+                  fill="#ffb56b"
+                />
+                <rect
+                  x="8"
+                  y="7"
+                  width="30"
+                  height="30"
+                  rx="8"
+                  fill="currentColor"
+                  stroke="white"
+                  strokeWidth="2"
+                />
+                <circle cx="27.5" cy="16" r="3.2" fill="white" />
+                <path d="M13 28.5l6.6-9 5.1 6.1 3.5-3.8 5 6.7a2 2 0 01-2 2H15a2 2 0 01-2-2z" fill="white" />
               </svg>
-            </a>
-          </div>
-          <p className="project-note">
-            免费开源，请勿付费购买 · <Link to="/sponsor">欢迎赞赏</Link>
-          </p>
+              GPT Image Studio
+            </Link>
+          </h1>
+          <p className="project-note">免登录、无需 API Key · 请勿付费购买</p>
         </div>
         <nav aria-label="主导航">
-          <Link to="/sponsor" className="nav-link">
-            赞赏
-            <ArrowUpRight size={14} />
+          <Link to="/guide" className="nav-link" aria-label="使用指南" title="使用指南">
+            <BookOpen size={17} />
+            <span>使用指南</span>
           </Link>
-          <Button variant="ghost" disabled={busy} onClick={() => setHistoryOpen(true)}>
+          <Link to="/sponsor" className="nav-link" aria-label="欢迎赞赏" title="欢迎赞赏">
+            <Heart size={17} />
+            <span>赞赏</span>
+          </Link>
+          <a
+            href={githubRepository}
+            target="_blank"
+            rel="noreferrer"
+            aria-label="GitHub 仓库"
+            title="GitHub 仓库"
+            className="github-link"
+          >
+            <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20" aria-hidden="true">
+              <path d="M12 .75a11.25 11.25 0 0 0-3.558 21.923c.563.105.77-.244.77-.542 0-.267-.01-.975-.015-1.914-3.13.68-3.79-1.509-3.79-1.509-.512-1.3-1.25-1.646-1.25-1.646-1.022-.699.077-.685.077-.685 1.13.08 1.725 1.16 1.725 1.16 1.005 1.723 2.636 1.225 3.278.937.103-.728.393-1.225.715-1.507-2.499-.284-5.126-1.25-5.126-5.563 0-1.229.44-2.233 1.16-3.02-.116-.284-.503-1.429.11-2.978 0 0 .945-.302 3.094 1.154A10.79 10.79 0 0 1 12 6.191a10.8 10.8 0 0 1 2.818.379c2.148-1.456 3.091-1.154 3.091-1.154.615 1.549.228 2.694.112 2.978.722.787 1.159 1.791 1.159 3.02 0 4.324-2.631 5.276-5.138 5.555.404.349.765 1.039.765 2.094 0 1.512-.014 2.732-.014 3.103 0 .301.203.653.774.542A11.25 11.25 0 0 0 12 .75Z" />
+            </svg>
+          </a>
+          <Button
+            variant="outline"
+            className="history-button"
+            aria-label="历史记录"
+            disabled={busy}
+            onClick={() => setHistoryOpen(true)}
+          >
             <HistoryIcon size={17} />
-            历史记录
+            <span>历史记录</span>
           </Button>
         </nav>
       </header>
@@ -252,27 +300,52 @@ export function Studio() {
                   setMarkup(undefined);
                 }}
               >
+                {mode === 'generate' ? <Images size={17} /> : <PencilLine size={17} />}
                 {mode === 'generate' ? '文生图' : '图片编辑'}
               </button>
             ))}
           </fieldset>
-          <fieldset disabled={busy}>
-            <label className="prompt-label" htmlFor="prompt">
-              {settings.mode === 'edit' ? '描述你想修改的内容' : '描述你想生成的画面'}
-            </label>
-            <textarea
-              id="prompt"
-              value={settings.prompt}
-              maxLength={32000}
-              placeholder="主体、场景、光线、风格，以及你在意的细节…"
-              onChange={(e) => update({ prompt: e.target.value })}
-              onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                  e.preventDefault();
-                  void generate();
+          <fieldset className="form-fields" disabled={busy}>
+            <div className="prompt-heading">
+              <label htmlFor="prompt">{settings.mode === 'edit' ? '编辑提示词' : '提示词'}</label>
+              <button className="reset-action" type="button" onClick={startNew} title="新建并重置参数">
+                <RotateCcw size={14} />
+                重置
+              </button>
+            </div>
+            <div className="prompt-input">
+              <textarea
+                id="prompt"
+                value={settings.prompt}
+                maxLength={32000}
+                placeholder={
+                  settings.mode === 'edit'
+                    ? '描述要修改的部分和想保留的细节…'
+                    : '描述画面中的主体、场景和风格…'
                 }
-              }}
-            />
+                onChange={(e) => update({ prompt: e.target.value })}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    if (settings.prompt.trim()) void generate();
+                  }
+                }}
+              />
+              <div className="prompt-tools">
+                {settings.prompt && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      update({ prompt: '' });
+                      focusPrompt();
+                    }}
+                  >
+                    清空
+                  </button>
+                )}
+                <span>{settings.prompt.length} / 32000</span>
+              </div>
+            </div>
             <Controls
               settings={settings}
               disabled={busy}
@@ -305,7 +378,7 @@ export function Studio() {
               <p className="error">生图服务尚未配置完成，请联系站点维护者。</p>
             ) : null}
             {error && (
-              <div role="alert" className="error">
+              <div role="alert" className="error" ref={errorAlert}>
                 {error}
                 <button type="button" aria-label="关闭错误提示" onClick={() => setError('')}>
                   <X size={14} />
@@ -320,8 +393,9 @@ export function Studio() {
                 }
                 className="generate-button"
               >
-                {busy ? <LoaderCircle className="spin" size={17} /> : <ImagePlus size={17} />}
+                {busy ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={18} />}
                 {busy ? `生成中 · ${elapsed}s` : '生成图片'}
+                {!busy && <kbd aria-hidden="true">Ctrl ↵</kbd>}
               </Button>
               {busy && (
                 <Button
@@ -334,64 +408,91 @@ export function Studio() {
                 </Button>
               )}
             </div>
-            <Link to="/guide" className="nav-link mt-2 py-1">
-              使用指南
-            </Link>
           </div>
         </section>
-        <section className="output" aria-label="生成结果">
-          <div className="output-toolbar">
-            <span>
-              {selected
-                ? `${selected.settings.size === 'auto' ? '自动尺寸' : selected.settings.size.replace('x', ' × ')} · ${selected.format.toUpperCase()}`
-                : busy
-                  ? '正在创作'
-                  : '预览'}
-            </span>
-            <div>
-              <Button variant="ghost" disabled={busy} onClick={startNew}>
-                <Plus size={15} />
-                新建
-              </Button>
-              {selected && (
-                <>
-                  <Button
-                    variant="ghost"
-                    disabled={busy || ['svg', 'gif'].includes(selected.format)}
-                    onClick={() => sendToEdit(selected)}
-                  >
-                    <Pencil size={15} />
-                    继续编辑
-                  </Button>
-                  <Button
-                    variant="outline"
-                    onClick={() => downloadBlob(selected.image, `image-${selected.id}.${selected.format}`)}
-                  >
-                    <Download size={15} />
-                    下载
-                  </Button>
-                </>
-              )}
-            </div>
-          </div>
-          <div className={`canvas ${selected || preview ? 'has-image' : ''}`}>
-            {preview ? (
-              <LocalImage blob={preview} alt="生成中的临时预览" />
-            ) : selected ? (
-              <LocalImage blob={selected.image} alt={selected.settings.prompt} />
-            ) : (
-              <div className="empty-canvas">
-                {busy ? (
-                  <LoaderCircle className="spin" size={30} />
-                ) : (
-                  <ImagePlus size={30} strokeWidth={1.2} />
+        <section className="output" ref={output} aria-label={showGallery ? '示例图片' : '生成结果'}>
+          {showGallery ? (
+            <Gallery
+              key={settings.mode}
+              index={exampleIndex}
+              onSelect={setExampleIndex}
+              editing={settings.mode === 'edit'}
+              hasPrompt={!!settings.prompt.trim()}
+              onPrompt={(prompt) => {
+                update({ prompt });
+                setError('');
+                focusPrompt();
+              }}
+              onReference={(file) => {
+                setFiles([file]);
+                setError('');
+                focusPrompt();
+              }}
+            />
+          ) : (
+            <>
+              <div className="output-toolbar">
+                <h2>{selected ? '生成结果' : busy ? '正在生成' : '参考图预览'}</h2>
+                {selected && (
+                  <span className="image-info">
+                    {selected.settings.size === 'auto'
+                      ? '自动尺寸'
+                      : selected.settings.size.replace('x', ' × ')}{' '}
+                    · {selected.format.toUpperCase()}
+                  </span>
                 )}
-                <p>{busy ? '正在等待图像生成' : '从一个画面开始'}</p>
-                <span>{busy ? '结果会自动出现在这里' : '在左侧输入提示词，生成你的第一张图片'}</span>
+                <div className="output-actions">
+                  {selected && (
+                    <>
+                      <Button
+                        variant="ghost"
+                        disabled={busy || ['svg', 'gif'].includes(selected.format)}
+                        onClick={() => sendToEdit(selected)}
+                      >
+                        <Pencil size={15} />
+                        继续编辑
+                      </Button>
+                      <Button
+                        variant="outline"
+                        onClick={() =>
+                          downloadBlob(selected.image, `image-${selected.id}.${selected.format}`)
+                        }
+                      >
+                        <Download size={15} />
+                        下载
+                      </Button>
+                    </>
+                  )}
+                </div>
               </div>
-            )}
-            {preview && <span className="preview-label">生成中</span>}
-          </div>
+              <div className={`canvas ${selected || preview || (!busy && reference) ? 'has-image' : ''}`}>
+                {preview ? (
+                  <LocalImage blob={preview} alt="生成中的临时预览" />
+                ) : selected ? (
+                  <>
+                    <LocalImage blob={selected.image} alt={selected.settings.prompt} />
+                    <ExpandImage title="生成结果">
+                      <LocalImage blob={selected.image} alt={selected.settings.prompt} />
+                    </ExpandImage>
+                  </>
+                ) : !busy && reference ? (
+                  <>
+                    <LocalImage blob={reference} alt="第一张参考图" />
+                    <ExpandImage title="参考图">
+                      <LocalImage blob={reference} alt="第一张参考图" />
+                    </ExpandImage>
+                  </>
+                ) : (
+                  <output className="empty-canvas">
+                    <LoaderCircle className="spin" size={32} />
+                    <strong>正在生成图片</strong>
+                    <span aria-live="off">已等待 {elapsed} 秒</span>
+                  </output>
+                )}
+                {preview && <span className="preview-label">生成中</span>}
+              </div>
+            </>
+          )}
           {results.length > 1 && (
             <div className="result-strip">
               {results.map((art, i) => (
@@ -454,6 +555,7 @@ export function Studio() {
         revision={revision}
         onSelect={(art) => {
           setSelected(art);
+          revealOutput();
           setPreview(undefined);
           restore(normalizeSettings(art.settings));
           setResults([]);
