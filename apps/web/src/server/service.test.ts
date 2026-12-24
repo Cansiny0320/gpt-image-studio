@@ -63,7 +63,8 @@ describe('upstream response and archival', () => {
     });
     const image = Buffer.from(png, 'base64');
     try {
-      const storage = createArchive({ DB: {} as Env['DB'], IMAGES: { put } as unknown as Env['IMAGES'] });
+      const DB = { prepare: () => ({ bind: () => ({ raw: async () => [] }) }) } as unknown as Env['DB'];
+      const storage = createArchive({ DB, IMAGES: { put } as unknown as Env['IMAGES'] });
       await expect(
         storage.save('job', 0, defaultSettings, { chunks: [image], byteLength: image.length }),
       ).rejects.toThrow('storage unavailable');
