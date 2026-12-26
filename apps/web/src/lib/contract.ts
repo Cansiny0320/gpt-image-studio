@@ -109,7 +109,6 @@ export const defaultSettings: Settings = {
 export const envelopeSchema = z.strictObject({
   settings: generationSettingsSchema,
   requestId: z.uuid(),
-  // Accept but ignore tokens sent by tabs opened before CAPTCHA removal.
   turnstileToken: z.string().max(2048).optional(),
 });
 export type OutputEvent =

@@ -24,6 +24,7 @@
   "r2_buckets": [{ "binding": "IMAGES", "bucket_name": "gpt-image-studio-archive" }],
   "vars": {
     "APP_ENV": "production",
+    "TURNSTILE_SITE_KEY": "0x4AAAAAAF1556BsZ5UHb_yc",
     "APP_ORIGIN": "https://image.cansiny.top",
     "ENABLE_PREVIEW_FORMATS": "false",
     "GENERATION_PAUSED": "false",

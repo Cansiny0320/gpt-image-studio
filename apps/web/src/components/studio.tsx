@@ -17,6 +17,7 @@ import {
 import { Button } from './ui/button';
 import { Controls, normalizeSettings, compatibleGuides } from './controls';
 import { History } from './history';
+import { TurnstileWidget } from './turnstile';
 import { ExpandImage, LocalImage } from './image';
 import { Gallery } from './gallery';
 import { useStudio } from '../lib/store';
@@ -37,6 +38,7 @@ function imageBlob(b64: string, format: Settings['output_format']) {
 export function Studio() {
   const { settings, restore, update } = useStudio();
   const [config, setConfig] = useState<Awaited<ReturnType<typeof client.config>>>();
+  const [turnstileToken, setTurnstileToken] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
@@ -93,7 +95,8 @@ export function Studio() {
     }
   };
   const generate = async () => {
-    if (controller.current || busy || !config?.configured || config.generationPauseReason) return;
+    if (controller.current || busy || !config?.configured || config.generationPauseReason || !turnstileToken)
+      return;
     const parsed = generationSettingsSchema.safeParse(settings);
     if (!parsed.success) {
       setError(parsed.error.issues[0]?.message ?? '请检查参数');
@@ -129,10 +132,14 @@ export function Studio() {
     setSelected(undefined);
     setPreview(undefined);
     setElapsed(0);
+    setTurnstileToken('');
     setBusy(true);
     revealOutput();
     const form = new FormData();
-    form.set('payload', JSON.stringify({ settings: snapshot, requestId: crypto.randomUUID() }));
+    form.set(
+      'payload',
+      JSON.stringify({ settings: snapshot, requestId: crypto.randomUUID(), turnstileToken }),
+    );
     if (snapshot.mode === 'edit') {
       files.forEach((file) => form.append('image', file));
       if (guides.mask) form.set('mask', guides.mask);
@@ -385,16 +392,27 @@ export function Studio() {
                 </button>
               </div>
             )}
+            {!busy && config?.configured && !config.generationPauseReason && (
+              <TurnstileWidget siteKey={config.turnstileSiteKey} onToken={setTurnstileToken} />
+            )}
             <div className="generate-buttons">
               <Button
                 onClick={() => void generate()}
                 disabled={
-                  busy || !config?.configured || !!config.generationPauseReason || !settings.prompt.trim()
+                  busy ||
+                  !config?.configured ||
+                  !!config.generationPauseReason ||
+                  !turnstileToken ||
+                  !settings.prompt.trim()
                 }
                 className="generate-button"
               >
                 {busy ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={18} />}
-                {busy ? `生成中 · ${elapsed}s` : '生成图片'}
+                {busy
+                  ? `生成中 · ${elapsed}s`
+                  : config?.configured && !config.generationPauseReason && !turnstileToken
+                    ? '等待人机验证'
+                    : '生成图片'}
                 {!busy && <kbd aria-hidden="true">Ctrl ↵</kbd>}
               </Button>
               {busy && (

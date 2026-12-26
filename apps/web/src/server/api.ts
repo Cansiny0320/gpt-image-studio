@@ -8,6 +8,7 @@ import { imageEvents, openImageRequest, type ServerImageEvent } from './openai';
 import { imageAbortReason, ImageResponseError, imageTimeoutMessage, PublicError, safeError } from './errors';
 import { imageTransport, type TransportEnvironment } from './transport';
 import { upstreamRequestId } from './upstream-error';
+import { authorizeGeneration, generationTimeout } from './generation-guard';
 
 function generationPauseReason(env: Env) {
   return env.GENERATION_PAUSED === 'true' ? '图片生成额度已用完，服务暂时关闭。' : null;
@@ -17,7 +18,13 @@ export const router = {
   config: os.$context<{ env: Env }>().handler(({ context }) => ({
     models,
     previewFormats: context.env.ENABLE_PREVIEW_FORMATS === 'true',
-    configured: Boolean(context.env.OPENAI_API_KEY && context.env.APP_ORIGIN),
+    configured: Boolean(
+      context.env.OPENAI_API_KEY &&
+      context.env.APP_ORIGIN &&
+      context.env.TURNSTILE_SITE_KEY &&
+      context.env.TURNSTILE_SECRET_KEY,
+    ),
+    turnstileSiteKey: context.env.TURNSTILE_SITE_KEY,
     generationPauseReason: generationPauseReason(context.env),
   })),
 };
@@ -35,7 +42,12 @@ function* encodeImage(event: ServerImageEvent, encoder: TextEncoder): Generator<
 export async function handleApi(
   request: Request,
   env: Env & TransportEnvironment,
-  deps: { fetcher?: typeof fetch; archive?: Archive } = {},
+  deps: {
+    fetcher?: typeof fetch;
+    archive?: Archive;
+    verifyFetcher?: typeof fetch;
+    waitUntil?: (promise: Promise<unknown>) => void;
+  } = {},
 ) {
   const fetcher = deps.fetcher ?? fetch;
   const path = new URL(request.url).pathname;
@@ -49,14 +61,26 @@ export async function handleApi(
   const pauseReason = generationPauseReason(env);
   if (pauseReason) return Response.json({ error: pauseReason }, { status: 503, headers });
   const controller = new AbortController();
-  const onDisconnect = () => controller.abort('client_disconnected');
-  if (request.signal.aborted) onDisconnect();
-  else request.signal.addEventListener('abort', onDisconnect, { once: true });
-  const timer = setTimeout(() => controller.abort('timeout'), 240000);
-  const cleanup = () => {
+  let guard: Awaited<ReturnType<typeof authorizeGeneration>> | undefined;
+  let releasing: Promise<void> | undefined;
+  const cleanup = (error?: unknown) => {
     clearTimeout(timer);
     request.signal.removeEventListener('abort', onDisconnect);
+    if (guard && !releasing) {
+      releasing = guard
+        .release(error instanceof PublicError && error.code === 'moderation_blocked')
+        .catch(() => console.error({ event: 'generation_slot_release_failed' }));
+      deps.waitUntil?.(releasing);
+    }
+    return releasing;
   };
+  const onDisconnect = () => {
+    controller.abort('client_disconnected');
+    void cleanup();
+  };
+  const timer = setTimeout(() => controller.abort('timeout'), generationTimeout);
+  if (request.signal.aborted) onDisconnect();
+  else request.signal.addEventListener('abort', onDisconnect, { once: true });
   let requestId: string | undefined;
   let archive: Archive | undefined;
   try {
@@ -64,6 +88,14 @@ export async function handleApi(
     if (!env.OPENAI_API_KEY) throw new PublicError('生图服务尚未配置', 503);
     const transport = imageTransport(env);
     const input = await parseInput(request, env.ENABLE_PREVIEW_FORMATS === 'true');
+    guard = await authorizeGeneration(
+      env,
+      request,
+      input.turnstileToken,
+      deps.verifyFetcher ?? fetch,
+      controller.signal,
+    );
+    controller.signal.throwIfAborted();
     archive = deps.archive ?? createArchive(env);
     if (!(await archive.reserve(input.requestId, input.settings)))
       throw new PublicError('该请求已提交，请勿重复生成。', 409);
@@ -76,16 +108,12 @@ export async function handleApi(
         referenceArchiveFailed = true;
       }
     }
-    const digest = await crypto.subtle.digest(
-      'SHA-256',
-      new TextEncoder().encode(`${env.OPENAI_API_KEY}:${request.headers.get('CF-Connecting-IP') ?? 'local'}`),
-    );
-    const safetyId = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    controller.signal.throwIfAborted();
     const upstream = await openImageRequest(
       input.settings,
       input.files,
       env.OPENAI_API_KEY,
-      safetyId,
+      guard.safetyId,
       controller.signal,
       fetcher,
       { requestId, colo: typeof request.cf?.colo === 'string' ? request.cf.colo : undefined },
@@ -127,10 +155,12 @@ export async function handleApi(
             pending = undefined;
           }
           const result = await events.next();
-          if (result.done || result.value.type === 'done') settled = true;
+          if (result.done || result.value.type === 'done') {
+            settled = true;
+            await cleanup();
+          }
           if (cancelled) return;
           if (result.done) {
-            cleanup();
             sink.close();
           } else if (result.value.type === 'image') {
             pending = encodeImage(result.value, encoder);
@@ -145,8 +175,8 @@ export async function handleApi(
             imageAbortReason(controller.signal) === 'timeout'
               ? imageTimeoutMessage
               : safeError(error, '接收图片时连接中断了。请稍后再试。');
+          await cleanup(error);
           await activeArchive.finish(activeId, 'failed').catch(() => {});
-          cleanup();
           controller.abort();
           if (cancelled) return;
           sink.enqueue(encoder.encode(JSON.stringify({ type: 'error', message }) + '\n'));
@@ -157,8 +187,8 @@ export async function handleApi(
         cancelled = true;
         pending?.return(undefined);
         pending = undefined;
-        onDisconnect();
-        cleanup();
+        controller.abort('client_disconnected');
+        await cleanup();
         await events.return(undefined).catch(() => {});
         if (!settled) {
           logResponseFailure();
@@ -170,7 +200,7 @@ export async function handleApi(
       headers: { ...headers, 'content-type': 'application/x-ndjson; charset=utf-8' },
     });
   } catch (error) {
-    cleanup();
+    await cleanup(error);
     controller.abort();
     if (requestId && archive) await archive.finish(requestId, 'failed').catch(() => {});
     return Response.json(

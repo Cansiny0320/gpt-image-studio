@@ -104,14 +104,32 @@ it('shares reference and output bytes across requests without merging slots or r
     const body = new FormData();
     body.set(
       'payload',
-      JSON.stringify({ requestId, settings: { ...defaultSettings, mode: 'edit', prompt: 'blue' } }),
+      JSON.stringify({
+        requestId,
+        turnstileToken: crypto.randomUUID(),
+        settings: { ...defaultSettings, mode: 'edit', prompt: 'blue' },
+      }),
     );
     body.append('image', file(png));
     body.append('image', file(png));
     const response = await handleApi(
-      new Request(`${origin}/api/generate`, { method: 'POST', headers: { origin }, body }),
-      { ...env, APP_ORIGIN: origin, OPENAI_API_KEY: 'test', IMAGE_RELAY_ORIGIN: '' },
-      { fetcher },
+      new Request(`${origin}/api/generate`, {
+        method: 'POST',
+        headers: { origin, 'CF-Connecting-IP': '192.0.2.1' },
+        body,
+      }),
+      {
+        ...env,
+        APP_ORIGIN: origin,
+        OPENAI_API_KEY: 'test',
+        IMAGE_RELAY_ORIGIN: '',
+        TURNSTILE_SECRET_KEY: 'test',
+      },
+      {
+        fetcher,
+        verifyFetcher: async () =>
+          Response.json({ success: true, hostname: '127.0.0.1', action: 'generate' }),
+      },
     );
     expect(await response.text()).toContain('"archived":true');
   }

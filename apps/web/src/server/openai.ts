@@ -103,7 +103,11 @@ export async function openImageRequest(
       phase: 'upstream_request',
       ...diagnostic,
     });
-    throw new PublicError(upstreamErrorMessage(diagnostic), response.status === 429 ? 429 : 502);
+    throw new PublicError(
+      upstreamErrorMessage(diagnostic),
+      response.status === 429 ? 429 : 502,
+      diagnostic.code,
+    );
   }
   if (!response.body) {
     console.error({

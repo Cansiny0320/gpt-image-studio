@@ -1,0 +1,125 @@
+import { PublicError } from './errors';
+
+const minute = 60_000;
+const hour = 60 * minute;
+const day = 24 * hour;
+export const generationTimeout = 4 * minute;
+const streakWindow = 10 * minute;
+const cooldown = 15 * minute;
+
+async function digest(value: string) {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function verifyTurnstile(
+  env: Env,
+  ip: string,
+  token: string,
+  fetcher: typeof fetch,
+  signal: AbortSignal,
+) {
+  const unavailable = new PublicError('人机验证服务暂时不可用，请稍后重试。', 503);
+  const result = await fetcher('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ secret: env.TURNSTILE_SECRET_KEY, response: token, remoteip: ip }),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+    redirect: 'manual',
+  })
+    .then(async (response) => {
+      if (!response.ok) throw unavailable;
+      return response.json<{
+        success: boolean;
+        hostname: string;
+        action: string;
+        metadata?: { result_with_testing_key?: boolean };
+      }>();
+    })
+    .catch(() => {
+      throw unavailable;
+    });
+  const hostname = new URL(env.APP_ORIGIN).hostname;
+  if (
+    env.APP_ENV === 'development' &&
+    ['localhost', '127.0.0.1'].includes(hostname) &&
+    result?.success === true &&
+    result.metadata?.result_with_testing_key === true
+  )
+    return crypto.randomUUID();
+  if (
+    result?.success !== true ||
+    result.hostname !== hostname ||
+    result.action !== 'generate' ||
+    result.metadata?.result_with_testing_key
+  )
+    throw new PublicError('人机验证未通过或已过期，请重新验证。', 403);
+  return token;
+}
+
+const limitReason = `
+  SELECT CASE
+    WHEN count(*) FILTER (WHERE finished_at IS NULL AND started_at > ?2 - ${generationTimeout}) > 0 THEN 'busy'
+    WHEN (
+      SELECT count(*) = 3 AND min(moderated) = 1
+        AND max(finished_at) - min(finished_at) <= ${streakWindow}
+        AND max(finished_at) > ?2 - ${cooldown}
+      FROM (SELECT moderated, finished_at FROM generation_limits WHERE ip_hash = ?1
+        ORDER BY started_at DESC, rowid DESC LIMIT 3)
+    ) THEN 'moderated'
+    WHEN count(*) >= 100 THEN 'day'
+    WHEN count(*) FILTER (WHERE started_at > ?2 - ${hour}) >= 30 THEN 'hour'
+    WHEN count(*) FILTER (WHERE started_at > ?2 - ${minute}) >= 4 THEN 'minute'
+  END AS reason FROM generation_limits WHERE ip_hash = ?1 AND started_at > ?2 - ${day}`;
+
+const messages = {
+  busy: '当前 IP 已有任务正在生成，请等它完成后再试。',
+  moderated: '连续多次未通过内容审核，请在最后一次审核失败 15 分钟后再试。',
+  minute: '当前 IP 每分钟最多生成 4 次，请稍后再试。',
+  hour: '当前 IP 每小时最多生成 30 次，请稍后再试。',
+  day: '当前 IP 每 24 小时最多生成 100 次，请稍后再试。',
+};
+
+export async function authorizeGeneration(
+  env: Env,
+  request: Request,
+  token: string | undefined,
+  fetcher: typeof fetch,
+  signal: AbortSignal,
+) {
+  if (!env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET_KEY) throw new PublicError('人机验证尚未配置。', 503);
+  const ip = request.headers.get('CF-Connecting-IP');
+  if (!ip || !token || token.trim() !== token) throw new PublicError('请刷新页面并完成人机验证。', 403);
+  const verifiedToken = await verifyTurnstile(env, ip, token, fetcher, signal);
+  const [ipHash, tokenHash] = await Promise.all([
+    digest(`${env.OPENAI_API_KEY}:${ip}`),
+    digest(verifiedToken),
+  ]);
+  signal.throwIfAborted();
+  const now = Date.now();
+  const db = env.DB;
+  // Evaluate the limits inside the write, so simultaneous requests cannot both claim the slot.
+  const [, insert] = await db.batch([
+    db.prepare('DELETE FROM generation_limits WHERE started_at <= ?').bind(now - day),
+    db
+      .prepare(`INSERT INTO generation_limits (ip_hash,started_at,token_hash)
+      SELECT ?1,?2,?3 WHERE (${limitReason}) IS NULL ON CONFLICT(token_hash) DO NOTHING`)
+      .bind(ipHash, now, tokenHash),
+  ]);
+  if (!insert.meta.changes) {
+    const reason = await db.prepare(limitReason).bind(ipHash, now).first<keyof typeof messages>('reason');
+    if (reason) throw new PublicError(messages[reason], 429);
+    throw new PublicError('人机验证已使用，请重新验证。', 403);
+  }
+  return {
+    safetyId: ipHash,
+    async release(moderated: boolean) {
+      await db
+        .prepare(
+          'UPDATE generation_limits SET finished_at = ?, moderated = ? WHERE token_hash = ? AND finished_at IS NULL',
+        )
+        .bind(Date.now(), moderated ? 1 : 0, tokenHash)
+        .run();
+    },
+  };
+}

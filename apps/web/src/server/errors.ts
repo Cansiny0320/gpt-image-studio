@@ -2,6 +2,7 @@ export class PublicError extends Error {
   constructor(
     message: string,
     readonly status = 400,
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -16,7 +17,7 @@ export class ImageResponseError extends PublicError {
       expectedImages?: number;
     },
   ) {
-    super(message, 502);
+    super(message, 502, diagnostic.code);
   }
 }
 

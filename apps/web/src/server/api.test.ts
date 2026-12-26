@@ -4,6 +4,11 @@ import { parseInput } from './input';
 import { defaultSettings } from '../lib/contract';
 import type { Archive } from './archive';
 
+vi.mock('./generation-guard', () => ({
+  generationTimeout: 240_000,
+  authorizeGeneration: async () => ({ safetyId: 'test-id', release: async () => {} }),
+}));
+
 const origin = 'http://127.0.0.1:4327';
 const env = {
   APP_ENV: 'development',
@@ -504,7 +509,7 @@ describe('API boundary', () => {
       log.mockRestore();
     }
   });
-  it('accepts legacy tokens without performing verification', async () => {
+  it('keeps the Turnstile proof out of the upstream payload', async () => {
     const body = form();
     const payload = JSON.parse(body.get('payload') as string);
     payload.turnstileToken = 'expired-token-from-old-tab';
@@ -515,18 +520,6 @@ describe('API boundary', () => {
     await response.text();
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(fetcher.mock.calls[0][1]?.body).not.toContain('expired-token');
-  });
-  it('generates without a CAPTCHA token or Turnstile bindings in production', async () => {
-    const fetcher = upstream();
-    const response = await handleApi(
-      request(),
-      { ...env, APP_ENV: 'production' },
-      { fetcher, archive: archive() },
-    );
-    expect(response.status).toBe(200);
-    await response.text();
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(String(fetcher.mock.calls[0][0])).toBe('https://api.openai.com/v1/images/generations');
   });
 });
 describe('Japan relay', () => {
