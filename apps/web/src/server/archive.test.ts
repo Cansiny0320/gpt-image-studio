@@ -79,8 +79,9 @@ function traceArchive() {
 it('reuses D1 hits for references and outputs without accessing R2, even with a same-size legacy row', async () => {
   const data = Buffer.from('already indexed');
   const sha256 = createHash('sha256').update(data).digest('hex');
+  const oldKey = 'sha256/' + sha256;
   await env.DB.prepare('INSERT INTO image_objects (object_key, bytes, sha256) VALUES (?, ?, NULL), (?, ?, ?)')
-    .bind('unknown.png', data.length, 'existing.png', data.length, sha256)
+    .bind('unknown.png', data.length, oldKey, data.length, sha256)
     .run();
   await archive.reserve('cached', defaultSettings);
   const { storage, calls } = traceArchive();
@@ -89,9 +90,9 @@ it('reuses D1 hits for references and outputs without accessing R2, even with a 
   expect(calls).toEqual([]);
   expect(
     await env.DB.prepare("SELECT object_key FROM image_references WHERE request_id='cached'").raw(),
-  ).toEqual([['existing.png']]);
+  ).toEqual([[oldKey]]);
   expect(await env.DB.prepare("SELECT object_key FROM images WHERE request_id='cached'").raw()).toEqual([
-    ['existing.png'],
+    [oldKey],
   ]);
 });
 
@@ -115,7 +116,7 @@ it('shares reference and output bytes across requests without merging slots or r
     expect(await response.text()).toContain('"archived":true');
   }
   expect(fetcher).toHaveBeenCalledTimes(2);
-  const key = 'sha256/' + createHash('sha256').update(png).digest('hex');
+  const key = 'sha256/' + createHash('sha256').update(png).digest('hex') + '.png';
   const records = await env.DB.prepare(
     'SELECT request_id, position, object_key FROM image_references WHERE request_id IN (?, ?) ORDER BY request_id, position',
   )
@@ -145,13 +146,42 @@ it('reuses legacy bytes only after comparing the actual contents', async () => {
   const rows = await env.DB.prepare(
     "SELECT object_key FROM image_references WHERE request_id='edit' ORDER BY position",
   ).raw();
-  expect(rows).toEqual([['legacy-0.png'], [expect.stringMatching(/^sha256\//)]]);
+  expect(rows).toEqual([['legacy-0.png'], [expect.stringMatching(/^sha256\/[a-f0-9]{64}\.png$/)]]);
+});
+
+it.each([
+  ['jpeg', 'image/jpeg', 'jpg'],
+  ['webp', 'image/webp', 'webp'],
+  ['gif', 'image/gif', 'gif'],
+  ['svg', 'image/svg+xml', 'svg'],
+] as const)('stores %s with its file extension and MIME type', async (format, mime, extension) => {
+  const data = Buffer.from('output-' + format);
+  const sha256 = createHash('sha256').update(data).digest('hex');
+  const key = `sha256/${sha256}.${extension}`;
+  await archive.reserve(format, defaultSettings);
+  await archive.save(format, 0, { ...defaultSettings, output_format: format }, payload(data));
+  expect((await env.IMAGES.head(key))?.httpMetadata?.contentType).toBe(mime);
+  expect(
+    await env.DB.prepare('SELECT object_key FROM images WHERE request_id = ?')
+      .bind(format)
+      .first('object_key'),
+  ).toBe(key);
+  if (format === 'jpeg' || format === 'webp') {
+    const { storage, calls } = traceArchive();
+    await storage.saveReference(format, 0, new File([data], 'upload.png', { type: mime }));
+    expect(calls).toEqual([]);
+    expect(
+      await env.DB.prepare('SELECT object_key FROM image_references WHERE request_id = ?')
+        .bind(format)
+        .first('object_key'),
+    ).toBe(key);
+  }
 });
 
 it('recovers an unindexed R2 upload without overwriting it', async () => {
   const data = Buffer.from('pending');
   const sha256 = createHash('sha256').update(data).digest('hex');
-  const key = 'sha256/' + sha256;
+  const key = 'sha256/' + sha256 + '.png';
   const existing = await env.IMAGES.put(key, data, { sha256 });
   await archive.reserve('pending', defaultSettings);
   const { storage, calls } = traceArchive();
@@ -165,7 +195,7 @@ it('recovers an unindexed R2 upload without overwriting it', async () => {
 
 it('deduplicates concurrent outputs, keeps their bytes and survives a failed metadata insert', async () => {
   const data = Buffer.from('generated image');
-  const key = 'sha256/' + createHash('sha256').update(data).digest('hex');
+  const key = 'sha256/' + createHash('sha256').update(data).digest('hex') + '.png';
   await archive.reserve('batch', defaultSettings);
   const save = (index: number) => archive.save('batch', index, defaultSettings, payload(data));
   expect(await Promise.all([save(0), save(1)])).toEqual(['batch-0', 'batch-1']);

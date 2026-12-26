@@ -13,6 +13,12 @@ export interface Archive {
   finish(id: string, status: string): Promise<void>;
 }
 
+function archiveExtension(mime: string) {
+  if (mime === mimeTypes.jpeg) return 'jpg';
+  if (mime === mimeTypes.svg) return 'svg';
+  return mime.slice('image/'.length);
+}
+
 async function streamDigest(stream: ReadableStream<Uint8Array>) {
   const hash = createHash('sha256');
   await stream.pipeTo(
@@ -80,7 +86,7 @@ export function createArchive(env: Pick<Env, 'DB' | 'IMAGES'>): Archive {
       if (digest === sha256) return key;
     }
 
-    const objectKey = `sha256/${sha256}`;
+    const objectKey = `sha256/${sha256}.${archiveExtension(mime)}`;
     const options = {
       onlyIf: new Headers({ 'If-None-Match': '*' }),
       httpMetadata: { contentType: mime },
