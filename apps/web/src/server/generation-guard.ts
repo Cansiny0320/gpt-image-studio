@@ -1,4 +1,6 @@
 import { PublicError } from './errors';
+import { referenceDigest } from './archive';
+import { generationSession } from './generation-session';
 
 const minute = 60_000;
 const hour = 60 * minute;
@@ -16,6 +18,7 @@ async function verifyTurnstile(
   env: Env,
   ip: string,
   token: string,
+  session: string,
   fetcher: typeof fetch,
   signal: AbortSignal,
 ) {
@@ -33,6 +36,7 @@ async function verifyTurnstile(
         success: boolean;
         hostname: string;
         action: string;
+        cdata?: string;
         metadata?: { result_with_testing_key?: boolean };
       }>();
     })
@@ -51,11 +55,21 @@ async function verifyTurnstile(
     result?.success !== true ||
     result.hostname !== hostname ||
     result.action !== 'generate' ||
+    result.cdata !== session ||
     result.metadata?.result_with_testing_key
   )
     throw new PublicError('人机验证未通过或已过期，请重新验证。', 403);
   return token;
 }
+
+const imageLimits = {
+  minute: 4,
+  hour: 30,
+  day: 100,
+};
+const exceedMinute = `coalesce(sum(image_count) FILTER (WHERE started_at > ?2 - ${minute}),0) + ?3 > ${imageLimits.minute}`;
+const exceedHour = `coalesce(sum(image_count) FILTER (WHERE started_at > ?2 - ${hour}),0) + ?3 > ${imageLimits.hour}`;
+const exceedDay = `coalesce(sum(image_count),0) + ?3 > ${imageLimits.day}`;
 
 const limitReason = `
   SELECT CASE
@@ -67,30 +81,42 @@ const limitReason = `
       FROM (SELECT moderated, finished_at FROM generation_limits WHERE ip_hash = ?1
         ORDER BY started_at DESC, rowid DESC LIMIT 3)
     ) THEN 'moderated'
-    WHEN count(*) >= 100 THEN 'day'
-    WHEN count(*) FILTER (WHERE started_at > ?2 - ${hour}) >= 30 THEN 'hour'
-    WHEN count(*) FILTER (WHERE started_at > ?2 - ${minute}) >= 4 THEN 'minute'
+    WHEN ${exceedDay} THEN 'day'
+    WHEN ${exceedHour} THEN 'hour'
+    WHEN ${exceedMinute} THEN 'minute'
+    WHEN ?4 <> '[]' AND EXISTS (
+      SELECT 1 FROM generation_limit_references r
+      JOIN generation_limits g ON g.reference_batch=r.batch_id
+      WHERE r.sha256 IN (SELECT value FROM json_each(?4)) AND g.started_at > ?2 - ${day}
+      GROUP BY r.sha256 HAVING ${exceedDay} OR ${exceedHour} OR ${exceedMinute}
+    ) THEN 'reference'
   END AS reason FROM generation_limits WHERE ip_hash = ?1 AND started_at > ?2 - ${day}`;
 
 const messages = {
   busy: '当前 IP 已有任务正在生成，请等它完成后再试。',
   moderated: '连续多次未通过内容审核，请在最后一次审核失败 15 分钟后再试。',
-  minute: '当前 IP 每分钟最多生成 4 次，请稍后再试。',
-  hour: '当前 IP 每小时最多生成 30 次，请稍后再试。',
-  day: '当前 IP 每 24 小时最多生成 100 次，请稍后再试。',
+  minute: `当前 IP 每分钟最多生成 ${imageLimits.minute} 张图片，请减少张数或稍后再试。`,
+  hour: `当前 IP 每小时最多生成 ${imageLimits.hour} 张图片，请稍后再试。`,
+  day: `当前 IP 每 24 小时最多生成 ${imageLimits.day} 张图片，请稍后再试。`,
+  reference: '本次生成会超出参考图的使用限额，请减少张数或稍后再试。',
 };
 
 export async function authorizeGeneration(
   env: Env,
   request: Request,
   token: string | undefined,
+  imageCount: number,
+  references: File[],
   fetcher: typeof fetch,
   signal: AbortSignal,
 ) {
   if (!env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET_KEY) throw new PublicError('人机验证尚未配置。', 503);
   const ip = request.headers.get('CF-Connecting-IP');
-  if (!ip || !token || token.trim() !== token) throw new PublicError('请刷新页面并完成人机验证。', 403);
-  const verifiedToken = await verifyTurnstile(env, ip, token, fetcher, signal);
+  const session = generationSession(env, request);
+  if (!session || !ip || !token || token.trim() !== token)
+    throw new PublicError('请刷新页面并完成人机验证。', 403);
+  const verifiedToken = await verifyTurnstile(env, ip, token, session, fetcher, signal);
+  const hashes = [...new Set(await Promise.all(references.map(referenceDigest)))];
   const [ipHash, tokenHash] = await Promise.all([
     digest(`${env.OPENAI_API_KEY}:${ip}`),
     digest(verifiedToken),
@@ -98,16 +124,32 @@ export async function authorizeGeneration(
   signal.throwIfAborted();
   const now = Date.now();
   const db = env.DB;
-  // Evaluate the limits inside the write, so simultaneous requests cannot both claim the slot.
-  const [, insert] = await db.batch([
+  const referenceList = JSON.stringify(hashes);
+  const limits = [ipHash, now, imageCount, referenceList];
+  // A fresh batch ID prevents a rejected token replay from adding references to an earlier reservation.
+  const batchId = hashes.length ? crypto.randomUUID() : null;
+  const statements = [
     db.prepare('DELETE FROM generation_limits WHERE started_at <= ?').bind(now - day),
     db
-      .prepare(`INSERT INTO generation_limits (ip_hash,started_at,token_hash)
-      SELECT ?1,?2,?3 WHERE (${limitReason}) IS NULL ON CONFLICT(token_hash) DO NOTHING`)
-      .bind(ipHash, now, tokenHash),
-  ]);
+      .prepare(`INSERT INTO generation_limits (ip_hash,started_at,image_count,token_hash,reference_batch)
+      SELECT ?1,?2,?3,?5,?6 WHERE (${limitReason}) IS NULL ON CONFLICT(token_hash) DO NOTHING`)
+      .bind(...limits, tokenHash, batchId),
+  ];
+  if (batchId) {
+    statements.push(
+      db
+        .prepare(`INSERT INTO generation_limit_references (batch_id,sha256)
+       SELECT g.reference_batch, r.value FROM generation_limits g CROSS JOIN json_each(?1) r
+       WHERE g.reference_batch=?2`)
+        .bind(referenceList, batchId),
+    );
+  }
+  const [, insert] = await db.batch(statements);
   if (!insert.meta.changes) {
-    const reason = await db.prepare(limitReason).bind(ipHash, now).first<keyof typeof messages>('reason');
+    const reason = await db
+      .prepare(limitReason)
+      .bind(...limits)
+      .first<keyof typeof messages>('reason');
     if (reason) throw new PublicError(messages[reason], 429);
     throw new PublicError('人机验证已使用，请重新验证。', 403);
   }

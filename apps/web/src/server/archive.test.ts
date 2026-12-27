@@ -99,6 +99,25 @@ it('reuses D1 hits for references and outputs without accessing R2, even with a 
 it('shares reference and output bytes across requests without merging slots or retrying generation', async () => {
   const origin = 'http://127.0.0.1:4327';
   const fetcher = vi.fn(async () => Response.json({ data: [{ b64_json: png.toString('base64') }] }));
+  const cfg = {
+    ...env,
+    APP_ORIGIN: origin,
+    OPENAI_API_KEY: 'test',
+    IMAGE_RELAY_ORIGIN: '',
+    TURNSTILE_SECRET_KEY: 'test',
+  };
+  const setup = await handleApi(
+    new Request(origin + '/api/rpc/config', {
+      method: 'POST',
+      headers: { origin, 'CF-Connecting-IP': '192.0.2.1', 'content-type': 'application/json' },
+      body: '{}',
+    }),
+    cfg,
+  );
+  const cookie = setup.headers.get('set-cookie')!.split(';')[0];
+  const {
+    json: { turnstileCData },
+  } = (await setup.json()) as { json: { turnstileCData: string } };
   const ids = [crypto.randomUUID(), crypto.randomUUID()];
   for (const requestId of ids) {
     const body = new FormData();
@@ -115,20 +134,14 @@ it('shares reference and output bytes across requests without merging slots or r
     const response = await handleApi(
       new Request(`${origin}/api/generate`, {
         method: 'POST',
-        headers: { origin, 'CF-Connecting-IP': '192.0.2.1' },
+        headers: { origin, cookie, 'CF-Connecting-IP': '192.0.2.1' },
         body,
       }),
-      {
-        ...env,
-        APP_ORIGIN: origin,
-        OPENAI_API_KEY: 'test',
-        IMAGE_RELAY_ORIGIN: '',
-        TURNSTILE_SECRET_KEY: 'test',
-      },
+      cfg,
       {
         fetcher,
         verifyFetcher: async () =>
-          Response.json({ success: true, hostname: '127.0.0.1', action: 'generate' }),
+          Response.json({ success: true, hostname: '127.0.0.1', action: 'generate', cdata: turnstileCData }),
       },
     );
     expect(await response.text()).toContain('"archived":true');

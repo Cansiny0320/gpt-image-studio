@@ -9,13 +9,14 @@ import { imageAbortReason, ImageResponseError, imageTimeoutMessage, PublicError,
 import { imageTransport, type TransportEnvironment } from './transport';
 import { upstreamRequestId } from './upstream-error';
 import { authorizeGeneration, generationTimeout } from './generation-guard';
+import { generationSession } from './generation-session';
 
 function generationPauseReason(env: Env) {
   return env.GENERATION_PAUSED === 'true' ? '图片生成额度已用完，服务暂时关闭。' : null;
 }
 
 export const router = {
-  config: os.$context<{ env: Env }>().handler(({ context }) => ({
+  config: os.$context<{ env: Env; request: Request; responseHeaders: Headers }>().handler(({ context }) => ({
     models,
     previewFormats: context.env.ENABLE_PREVIEW_FORMATS === 'true',
     configured: Boolean(
@@ -25,6 +26,7 @@ export const router = {
       context.env.TURNSTILE_SECRET_KEY,
     ),
     turnstileSiteKey: context.env.TURNSTILE_SITE_KEY,
+    turnstileCData: generationSession(context.env, context.request, context.responseHeaders),
     generationPauseReason: generationPauseReason(context.env),
   })),
 };
@@ -53,8 +55,14 @@ export async function handleApi(
   const path = new URL(request.url).pathname;
   const headers = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
   if (path.startsWith('/api/rpc/')) {
-    const result = await rpc.handle(request, { prefix: '/api/rpc', context: { env } });
-    return result.response ?? new Response('Not found', { status: 404, headers });
+    const responseHeaders = new Headers(headers);
+    const result = await rpc.handle(request, {
+      prefix: '/api/rpc',
+      context: { env, request, responseHeaders },
+    });
+    if (!result.response) return new Response('Not found', { status: 404, headers });
+    responseHeaders.forEach((value, key) => result.response.headers.set(key, value));
+    return result.response;
   }
   if (path !== '/api/generate') return new Response('Not found', { status: 404, headers });
   if (request.method !== 'POST') return new Response('Method not allowed', { status: 405, headers });
@@ -92,6 +100,8 @@ export async function handleApi(
       env,
       request,
       input.turnstileToken,
+      input.settings.n,
+      input.files.images,
       deps.verifyFetcher ?? fetch,
       controller.signal,
     );

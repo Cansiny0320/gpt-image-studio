@@ -31,6 +31,17 @@ async function streamDigest(stream: ReadableStream<Uint8Array>) {
   return hash.digest('hex');
 }
 
+const referenceHashes = new WeakMap<File, Promise<string>>();
+
+export function referenceDigest(file: File) {
+  let digest = referenceHashes.get(file);
+  if (!digest) {
+    digest = streamDigest(file.stream());
+    referenceHashes.set(file, digest);
+  }
+  return digest;
+}
+
 async function putOutput(bucket: R2Bucket, key: string, image: ImagePayload, options: R2PutOptions) {
   const { readable, writable } = new FixedLengthStream(image.byteLength);
   const stop = new AbortController();
@@ -64,7 +75,7 @@ export function createArchive(env: Pick<Env, 'DB' | 'IMAGES'>): Archive {
       for (const chunk of source.chunks) hash.update(chunk);
       sha256 = hash.digest('hex');
     } else {
-      sha256 = await streamDigest(source.stream());
+      sha256 = await referenceDigest(source);
     }
     const bytes = 'chunks' in source ? source.byteLength : source.size;
     const candidates = await db

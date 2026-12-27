@@ -149,6 +149,10 @@ export function Studio() {
       const response = await fetch('/api/generate', { method: 'POST', body: form, signal: abort.signal });
       if (!response.ok) {
         const data = (await response.json()) as { error?: string };
+        if (response.status === 403) {
+          const refreshed = await client.config().catch(() => undefined);
+          if (refreshed) setConfig(refreshed);
+        }
         throw new Error(data.error ?? '生成失败，请稍后再试');
       }
       if (!response.body) throw new Error('服务未返回结果');
@@ -393,7 +397,11 @@ export function Studio() {
               </div>
             )}
             {!busy && config?.configured && !config.generationPauseReason && (
-              <TurnstileWidget siteKey={config.turnstileSiteKey} onToken={setTurnstileToken} />
+              <TurnstileWidget
+                siteKey={config.turnstileSiteKey}
+                cData={config.turnstileCData}
+                onToken={setTurnstileToken}
+              />
             )}
             <div className="generate-buttons">
               <Button

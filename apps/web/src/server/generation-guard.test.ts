@@ -8,7 +8,9 @@ import type { Archive } from './archive';
 const origin = 'https://studio.test';
 const ip = '192.0.2.24';
 const proof = { success: true, hostname: 'studio.test', action: 'generate' };
-const verify = vi.fn<typeof fetch>(async () => Response.json(proof));
+const verify = vi.fn(async (_url: RequestInfo | URL, _init: RequestInit | undefined, cdata: string) =>
+  Response.json({ ...proof, cdata }),
+);
 const success = () => Response.json({ data: [{ b64_json: 'aGVsbG8=' }] });
 const upstream = vi.fn<typeof fetch>(async () => success());
 const archive: Archive = {
@@ -30,7 +32,9 @@ beforeAll(async () => {
     TURNSTILE_SECRET_KEY: 'secret',
     IMAGE_RELAY_ORIGIN: '',
   };
-  const sql = readFileSync('drizzle/0004_generation_limits.sql', 'utf8');
+  const sql =
+    readFileSync('drizzle/0004_generation_limits.sql', 'utf8') +
+    readFileSync('drizzle/0005_image_quotas.sql', 'utf8');
   await env.DB.batch(
     sql
       .split(';')
@@ -51,23 +55,160 @@ afterAll(async () => {
   await platform?.dispose();
 });
 
-function generate(token: string | undefined = crypto.randomUUID(), addr = ip, config = env) {
+async function session(addr = ip) {
+  const response = await handleApi(
+    new Request(origin + '/api/rpc/config', {
+      method: 'POST',
+      headers: {
+        origin,
+        'cf-connecting-ip': addr,
+        'user-agent': 'browser-a',
+        'content-type': 'application/json',
+      },
+      body: '{}',
+    }),
+    env,
+  );
+  const settings = (await response.json()) as { json: { turnstileCData: string } };
+  return { cookie: response.headers.get('set-cookie') ?? '', data: settings.json.turnstileCData };
+}
+const png = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aUe0AAAAASUVORK5CYII=',
+  'base64',
+);
+async function generate(
+  token: string = crypto.randomUUID(),
+  addr = ip,
+  config = env,
+  options?: { n: number; refs: string[]; headers: Record<string, string> },
+) {
+  const { n, refs, headers } = options ?? { n: 1, refs: [], headers: {} };
+  const { cookie, data } = await session(addr);
   const body = new FormData();
   body.set(
     'payload',
     JSON.stringify({
       requestId: crypto.randomUUID(),
-      settings: { ...defaultSettings, prompt: 'test', stream: false, partial_images: 0 },
       turnstileToken: token || undefined,
+      settings: {
+        ...defaultSettings,
+        mode: refs.length ? 'edit' : 'generate',
+        prompt: 'test',
+        n,
+        stream: false,
+        partial_images: 0,
+      },
     }),
+  );
+  refs.forEach((ref, i) =>
+    body.append(
+      'image',
+      new File([Buffer.concat([png, Buffer.from(ref)])], 'image-' + i + '.png', { type: 'image/png' }),
+    ),
   );
   const request = new Request(origin + '/api/generate', {
     method: 'POST',
-    headers: { origin, 'cf-connecting-ip': addr },
+    headers: {
+      origin,
+      'cf-connecting-ip': addr,
+      cookie: cookie.split(';')[0],
+      'user-agent': 'browser-a',
+      ...headers,
+    },
     body,
   });
-  return handleApi(request, config, { fetcher: upstream, verifyFetcher: verify, archive });
+  return handleApi(request, config, {
+    archive,
+    verifyFetcher: (url, init) => verify(url, init, data),
+    fetcher: options
+      ? async () => Response.json({ data: Array.from({ length: n }, () => ({ b64_json: 'aGVsbG8=' })) })
+      : upstream,
+  });
 }
+function issue(n: number, addr: string, refs: string[] = [], headers: Record<string, string> = {}) {
+  return generate(crypto.randomUUID(), addr, env, { n, refs, headers });
+}
+async function consume(response: Response) {
+  expect(response.status).toBe(200);
+  expect(await response.text()).toContain('"type":"done"');
+}
+it('binds the challenge to the HttpOnly browser session and client context', async () => {
+  const a = await session(),
+    b = await session();
+  expect(a.cookie).toMatch(/^__Host-/);
+  expect(a.cookie).toContain('Secure');
+  expect(a.cookie).toContain('HttpOnly');
+  expect(a.cookie).toContain('SameSite=Strict');
+  expect(a.data).toMatch(/^[a-f0-9]{64}$/);
+  expect(a.data).not.toBe(b.data);
+  for (const headers of [
+    { cookie: '' },
+    { cookie: b.cookie.split(';')[0] },
+    { 'user-agent': 'browser-b' },
+    { 'cf-connecting-ip': '192.0.2.99' },
+  ] as Record<string, string>[]) {
+    expect((await issue(1, ip, [], headers)).status).toBe(403);
+  }
+  expect(archive.reserve).not.toHaveBeenCalled();
+  await consume(await issue(1, ip));
+});
+it('counts requested output images including multi-image attempts before contacting the provider', async () => {
+  await consume(await issue(3, ip));
+  expect((await issue(2, ip)).status).toBe(429);
+  await consume(await issue(1, ip));
+  expect((await issue(1, ip)).status).toBe(429);
+  expect(archive.reserve).toHaveBeenCalledTimes(2);
+  now += 60000;
+  await consume(await issue(2, ip));
+});
+it('counts each distinct reference once across addresses, names, order and sets', async () => {
+  await consume(await issue(3, ip, ['a', 'a', 'b']));
+  await consume(await issue(1, '192.0.2.26', ['b', 'a']));
+  const blocked = await issue(1, '192.0.2.33', ['c', 'a']);
+  expect(blocked.status).toBe(429);
+  expect(await blocked.text()).toContain('参考图');
+  expect(archive.reserve).toHaveBeenCalledTimes(2);
+  expect(archive.saveReference).toHaveBeenCalledTimes(5);
+  await consume(await issue(3, '192.0.2.33', ['c']));
+  now += 60000;
+  await consume(await issue(2, ip, ['a']));
+});
+it('atomically limits competing submissions of a shared reference across IPs', async () => {
+  const rs = await Promise.all([issue(3, ip, ['x']), issue(3, '192.0.2.33', ['x'])]);
+  expect(rs.map((r) => r.status).sort()).toEqual([200, 429]);
+  await Promise.all(rs.map((r) => r.text()));
+  expect(archive.reserve).toHaveBeenCalledOnce();
+});
+it.each([
+  [30, 3600000],
+  [100, 86400000],
+])(
+  'applies the %i-image budget per reference and expires old links',
+  async (limit, window) => {
+    const count = Math.ceil(limit / 3);
+    for (let i = 0; i < count; i++) {
+      await consume(await issue(Math.min(3, limit - 3 * i), '192.0.2.' + (i + 1), ['common']));
+      now += Math.floor(window / count);
+    }
+    now += window % count;
+    now--;
+    expect((await issue(1, '192.0.2.200', ['common'])).status).toBe(429);
+    now++;
+    await consume(await issue(3, '192.0.2.200', ['common']));
+    if (limit === 100)
+      expect(await env.DB.prepare('SELECT count(*) FROM generation_limit_references').first('count(*)')).toBe(
+        count,
+      );
+  },
+  20000,
+);
+it('keeps quotas intact on token reuse with different reference files', async () => {
+  const options = { n: 1, refs: ['one'], headers: {} };
+  await consume(await generate('same', ip, env, options));
+  const replay = await generate('same', '192.0.2.26', env, { ...options, refs: ['two'] });
+  expect(replay.status).toBe(403);
+  expect(await env.DB.prepare('SELECT count(*) FROM generation_limit_references').first('count(*)')).toBe(1);
+});
 async function complete() {
   const response = await generate();
   expect(response.status).toBe(200);
@@ -79,6 +220,8 @@ it('fails closed before reserving, writing images or generating', async () => {
   expect((await generate('abc', '')).status).toBe(403);
   expect(verify).not.toHaveBeenCalled();
   for (const body of [
+    proof,
+    { ...proof, cdata: 'wrong' },
     { ...proof, success: false },
     { ...proof, hostname: 'other.test' },
     { ...proof, action: 'login' },

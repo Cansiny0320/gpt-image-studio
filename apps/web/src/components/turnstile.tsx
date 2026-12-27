@@ -35,7 +35,15 @@ function loadScript() {
   return scriptPromise;
 }
 
-export function TurnstileWidget({ siteKey, onToken }: { siteKey: string; onToken: (token: string) => void }) {
+export function TurnstileWidget({
+  siteKey,
+  cData,
+  onToken,
+}: {
+  siteKey: string;
+  cData: string;
+  onToken: (token: string) => void;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -55,6 +63,7 @@ export function TurnstileWidget({ siteKey, onToken }: { siteKey: string; onToken
         const id = api.render(ref.current, {
           sitekey: siteKey,
           action: 'generate',
+          cData,
           theme: 'light',
           size: 'flexible',
           appearance: 'interaction-only',
@@ -69,7 +78,7 @@ export function TurnstileWidget({ siteKey, onToken }: { siteKey: string; onToken
       })
       .catch(fail);
     return () => lifecycle.abort();
-  }, [siteKey, onToken, failed]);
+  }, [siteKey, cData, onToken, failed]);
   return failed ? (
     <div role="alert" className="error">
       人机验证未完成，请检查网络后重试。
