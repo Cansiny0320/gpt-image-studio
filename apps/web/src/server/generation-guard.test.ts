@@ -34,7 +34,8 @@ beforeAll(async () => {
   };
   const sql =
     readFileSync('drizzle/0004_generation_limits.sql', 'utf8') +
-    readFileSync('drizzle/0005_image_quotas.sql', 'utf8');
+    readFileSync('drizzle/0005_image_quotas.sql', 'utf8') +
+    readFileSync('drizzle/0006_generation_ip_bans.sql', 'utf8');
   await env.DB.batch(
     sql
       .split(';')
@@ -44,6 +45,7 @@ beforeAll(async () => {
 }, 20000);
 beforeEach(async () => {
   await env.DB.prepare('DELETE FROM generation_limits').run();
+  await env.DB.prepare('DELETE FROM generation_hourly_rejections').run();
   vi.clearAllMocks();
   now = Date.now();
   vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -180,8 +182,8 @@ it('atomically limits competing submissions of a shared reference across IPs', a
   expect(archive.reserve).toHaveBeenCalledOnce();
 });
 it.each([
-  [30, 3600000],
-  [100, 86400000],
+  [10, 3600000],
+  [20, 86400000],
 ])(
   'applies the %i-image budget per reference and expires old links',
   async (limit, window) => {
@@ -195,7 +197,7 @@ it.each([
     expect((await issue(1, '192.0.2.200', ['common'])).status).toBe(429);
     now++;
     await consume(await issue(3, '192.0.2.200', ['common']));
-    if (limit === 100)
+    if (limit === 20)
       expect(await env.DB.prepare('SELECT count(*) FROM generation_limit_references').first('count(*)')).toBe(
         count,
       );
@@ -214,6 +216,125 @@ async function complete() {
   expect(response.status).toBe(200);
   expect(await response.text()).toContain('"type":"done"');
 }
+const minute = 60_000;
+const hour = 60 * minute;
+const day = 24 * hour;
+
+async function fillHour() {
+  for (let i = 0; i < 10; i++) {
+    await consume(await issue(3, ip));
+    now += minute;
+  }
+}
+
+async function triggerBan() {
+  for (let i = 0; i < 5; i++) {
+    const limited = await generate();
+    expect(limited.status).toBe(429);
+    expect(await limited.text()).toContain('每小时');
+  }
+  const banned = await generate();
+  expect(banned.status).toBe(429);
+  expect(await banned.text()).toContain('临时封禁');
+}
+
+it('escalates IP bans for repeated hourly rejections and releases at each exact expiry', async () => {
+  for (const duration of [2 * hour, day, 7 * day]) {
+    await fillHour();
+    await triggerBan();
+    const until = await env.DB.prepare(
+      'SELECT max(banned_until) AS expiry FROM generation_hourly_rejections',
+    ).first('expiry');
+    expect(until).toBe(now + duration);
+    await consume(await issue(1, '192.0.2.25'));
+    now += duration - 1;
+    const denied = await issue(1, ip, ['new']);
+    expect(denied.status).toBe(429);
+    expect(await denied.text()).toContain('临时封禁');
+    now++;
+  }
+  await complete();
+  expect(await env.DB.prepare('SELECT count(*) FROM generation_hourly_rejections').first('count(*)')).toBe(0);
+}, 20000);
+
+it('expires past attempts and bans exactly at the rolling 10-minute, 24-hour and 7-day boundaries', async () => {
+  await fillHour();
+  expect((await generate()).status).toBe(429);
+  now += 10 * minute;
+  await triggerBan();
+  const first = now;
+  now = first + day - 10 * minute;
+  await fillHour();
+  await triggerBan();
+  const bans = await env.DB.prepare(
+    'SELECT banned_until - rejected_at AS duration FROM generation_hourly_rejections WHERE banned_until IS NOT NULL',
+  ).all();
+  expect(bans.results).toEqual([{ duration: 2 * hour }, { duration: 2 * hour }]);
+  now = first + 7 * day - 10 * minute;
+  await fillHour();
+  await triggerBan();
+  now += 2 * hour;
+  await complete();
+}, 20000);
+
+it('counts each verified submission once and creates only one ban under concurrent retries', async () => {
+  await fillHour();
+  for (let i = 0; i < 6; i++) await generate('same-rejection');
+  for (let i = 0; i < 6; i++) expect((await generate('')).status).toBe(403);
+  expect(await env.DB.prepare('SELECT count(*) FROM generation_hourly_rejections').first('count(*)')).toBe(1);
+  const retries = await Promise.all(Array.from({ length: 10 }, () => generate()));
+  expect(retries.every((r) => r.status === 429)).toBe(true);
+  const result = await env.DB.prepare(
+    'SELECT count(*) attempts, count(banned_until) bans FROM generation_hourly_rejections',
+  ).first();
+  expect(result).toEqual({ attempts: 6, bans: 1 });
+  expect(archive.reserve).toHaveBeenCalledTimes(10);
+  expect(upstream).not.toHaveBeenCalled();
+  expect((await generate('same-rejection', '192.0.2.25')).status).toBe(403);
+  now += 2 * hour;
+  await complete();
+});
+
+it('does not count busy, per-minute or shared reference denials toward IP bans', async () => {
+  const active = await generate();
+  for (let i = 0; i < 6; i++) expect((await generate()).status).toBe(429);
+  await consume(active);
+  await consume(await issue(3, ip));
+  for (let i = 0; i < 6; i++) expect((await generate()).status).toBe(429);
+  for (const n of [3, 3, 3, 1]) {
+    now += minute;
+    await consume(await issue(n, '192.0.2.25', ['shared']));
+  }
+  now += minute;
+  for (let i = 0; i < 6; i++) {
+    const denied = await issue(1, ip, ['shared']);
+    expect(denied.status).toBe(429);
+    expect(await denied.text()).toContain('参考图');
+  }
+  expect(await env.DB.prepare('SELECT count(*) FROM generation_hourly_rejections').first('count(*)')).toBe(0);
+  await consume(await issue(1, ip, ['different']));
+});
+
+it('does not count daily limits as hourly retries', async () => {
+  await complete();
+  const key = await env.DB.prepare('SELECT ip_hash FROM generation_limits').first<string>('ip_hash');
+  const seed = env.DB.prepare(
+    'INSERT INTO generation_limits (token_hash,ip_hash,started_at,finished_at,image_count) VALUES (?,?,?,?,3)',
+  );
+  await env.DB.batch(
+    Array.from({ length: 33 }, (_, i) => {
+      const start = now - (i + 1) * 30 * minute;
+      return seed.bind(String(i), key, start, start);
+    }),
+  );
+  for (let i = 0; i < 6; i++) {
+    const denied = await generate();
+    expect(denied.status).toBe(429);
+    expect(await denied.text()).toContain('24 小时');
+  }
+  expect(await env.DB.prepare('SELECT count(*) FROM generation_hourly_rejections').first('count(*)')).toBe(0);
+});
+
 it('fails closed before reserving, writing images or generating', async () => {
   expect((await generate('')).status).toBe(403);
   expect((await generate('abc', ip, { ...env, TURNSTILE_SECRET_KEY: '' })).status).toBe(503);

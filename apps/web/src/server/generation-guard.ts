@@ -5,6 +5,9 @@ import { generationSession } from './generation-session';
 const minute = 60_000;
 const hour = 60 * minute;
 const day = 24 * hour;
+const week = 7 * day;
+const retryWindow = 10 * minute;
+const hourlyRetryLimit = 5;
 export const generationTimeout = 4 * minute;
 const streakWindow = 10 * minute;
 const cooldown = 15 * minute;
@@ -62,17 +65,17 @@ async function verifyTurnstile(
   return token;
 }
 
-const imageLimits = {
-  minute: 4,
-  hour: 30,
-  day: 100,
-};
-const exceedMinute = `coalesce(sum(image_count) FILTER (WHERE started_at > ?2 - ${minute}),0) + ?3 > ${imageLimits.minute}`;
-const exceedHour = `coalesce(sum(image_count) FILTER (WHERE started_at > ?2 - ${hour}),0) + ?3 > ${imageLimits.hour}`;
-const exceedDay = `coalesce(sum(image_count),0) + ?3 > ${imageLimits.day}`;
+const imageLimits = { minute: 4, hour: 30, day: 100 };
+const referenceLimits = { minute: 4, hour: 10, day: 20 };
+const minuteTotal = `coalesce(sum(image_count) FILTER (WHERE started_at > ?2 - ${minute}),0) + ?3`;
+const hourTotal = `coalesce(sum(image_count) FILTER (WHERE started_at > ?2 - ${hour}),0) + ?3`;
+const dayTotal = 'coalesce(sum(image_count),0) + ?3';
+
+const activeBan = `SELECT max(banned_until) FROM generation_hourly_rejections
+  WHERE ip_hash = ?1 AND rejected_at > ?2 - ${week} AND banned_until > ?2`;
 
 const limitReason = `
-  SELECT CASE
+  SELECT coalesce((${activeBan}), CASE
     WHEN count(*) FILTER (WHERE finished_at IS NULL AND started_at > ?2 - ${generationTimeout}) > 0 THEN 'busy'
     WHEN (
       SELECT count(*) = 3 AND min(moderated) = 1
@@ -81,16 +84,32 @@ const limitReason = `
       FROM (SELECT moderated, finished_at FROM generation_limits WHERE ip_hash = ?1
         ORDER BY started_at DESC, rowid DESC LIMIT 3)
     ) THEN 'moderated'
-    WHEN ${exceedDay} THEN 'day'
-    WHEN ${exceedHour} THEN 'hour'
-    WHEN ${exceedMinute} THEN 'minute'
+    WHEN ${dayTotal} > ${imageLimits.day} THEN 'day'
+    WHEN ${hourTotal} > ${imageLimits.hour} THEN 'hour'
+    WHEN ${minuteTotal} > ${imageLimits.minute} THEN 'minute'
     WHEN ?4 <> '[]' AND EXISTS (
       SELECT 1 FROM generation_limit_references r
       JOIN generation_limits g ON g.reference_batch=r.batch_id
       WHERE r.sha256 IN (SELECT value FROM json_each(?4)) AND g.started_at > ?2 - ${day}
-      GROUP BY r.sha256 HAVING ${exceedDay} OR ${exceedHour} OR ${exceedMinute}
+      GROUP BY r.sha256 HAVING ${dayTotal} > ${referenceLimits.day}
+        OR ${hourTotal} > ${referenceLimits.hour} OR ${minuteTotal} > ${referenceLimits.minute}
     ) THEN 'reference'
-  END AS reason FROM generation_limits WHERE ip_hash = ?1 AND started_at > ?2 - ${day}`;
+  END) AS reason FROM generation_limits WHERE ip_hash = ?1 AND started_at > ?2 - ${day}`;
+
+const recordHourlyRejection = `
+  INSERT INTO generation_hourly_rejections (ip_hash, rejected_at, token_hash, banned_until)
+  SELECT ?1, ?2, ?5, (
+    SELECT CASE WHEN count(*) FILTER (WHERE rejected_at > ?2 - ${retryWindow}) >= ${hourlyRetryLimit}
+      THEN ?2 + CASE
+        WHEN count(banned_until) >= 2 THEN ${week}
+        WHEN count(banned_until) FILTER (WHERE rejected_at > ?2 - ${day}) >= 1 THEN ${day}
+        ELSE ${2 * hour}
+      END
+    END FROM generation_hourly_rejections WHERE ip_hash = ?1 AND rejected_at > ?2 - ${week}
+  )
+  WHERE NOT EXISTS (SELECT 1 FROM generation_limits WHERE token_hash = ?5)
+    AND (${limitReason}) = 'hour'
+  ON CONFLICT(token_hash) DO NOTHING`;
 
 const messages = {
   busy: '当前 IP 已有任务正在生成，请等它完成后再试。',
@@ -98,7 +117,7 @@ const messages = {
   minute: `当前 IP 每分钟最多生成 ${imageLimits.minute} 张图片，请减少张数或稍后再试。`,
   hour: `当前 IP 每小时最多生成 ${imageLimits.hour} 张图片，请稍后再试。`,
   day: `当前 IP 每 24 小时最多生成 ${imageLimits.day} 张图片，请稍后再试。`,
-  reference: '本次生成会超出参考图的使用限额，请减少张数或稍后再试。',
+  reference: `同一张参考图每分钟最多生成 ${referenceLimits.minute} 张、每小时 ${referenceLimits.hour} 张、每 24 小时 ${referenceLimits.day} 张，请减少张数或稍后再试。`,
 };
 
 export async function authorizeGeneration(
@@ -130,10 +149,14 @@ export async function authorizeGeneration(
   const batchId = hashes.length ? crypto.randomUUID() : null;
   const statements = [
     db.prepare('DELETE FROM generation_limits WHERE started_at <= ?').bind(now - day),
+    db.prepare('DELETE FROM generation_hourly_rejections WHERE rejected_at <= ?').bind(now - week),
     db
       .prepare(`INSERT INTO generation_limits (ip_hash,started_at,image_count,token_hash,reference_batch)
-      SELECT ?1,?2,?3,?5,?6 WHERE (${limitReason}) IS NULL ON CONFLICT(token_hash) DO NOTHING`)
+      SELECT ?1,?2,?3,?5,?6 WHERE (${limitReason}) IS NULL
+      AND NOT EXISTS (SELECT 1 FROM generation_hourly_rejections WHERE token_hash = ?5)
+      ON CONFLICT(token_hash) DO NOTHING`)
       .bind(...limits, tokenHash, batchId),
+    db.prepare(recordHourlyRejection).bind(...limits, tokenHash),
   ];
   if (batchId) {
     statements.push(
@@ -144,12 +167,16 @@ export async function authorizeGeneration(
         .bind(referenceList, batchId),
     );
   }
-  const [, insert] = await db.batch(statements);
+  const [, , insert] = await db.batch(statements);
   if (!insert.meta.changes) {
     const reason = await db
       .prepare(limitReason)
       .bind(...limits)
-      .first<keyof typeof messages>('reason');
+      .first<keyof typeof messages | number>('reason');
+    if (typeof reason === 'number') {
+      const until = new Date(reason).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+      throw new PublicError(`当前 IP 因频繁超出每小时限额已被临时封禁，将于北京时间 ${until} 解封。`, 429);
+    }
     if (reason) throw new PublicError(messages[reason], 429);
     throw new PublicError('人机验证已使用，请重新验证。', 403);
   }
