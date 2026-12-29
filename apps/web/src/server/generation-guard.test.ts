@@ -26,6 +26,7 @@ beforeAll(async () => {
   platform = await getPlatformProxy<Env>({ persist: false, remoteBindings: false });
   env = {
     ...platform.env,
+    GENERATION_PAUSED: 'false',
     APP_ORIGIN: origin,
     OPENAI_API_KEY: 'test',
     TURNSTILE_SITE_KEY: 'widget',
@@ -35,7 +36,8 @@ beforeAll(async () => {
   const sql =
     readFileSync('drizzle/0004_generation_limits.sql', 'utf8') +
     readFileSync('drizzle/0005_image_quotas.sql', 'utf8') +
-    readFileSync('drizzle/0006_generation_ip_bans.sql', 'utf8');
+    readFileSync('drizzle/0006_generation_ip_bans.sql', 'utf8') +
+    readFileSync('drizzle/0007_prompt_quotas.sql', 'utf8');
   await env.DB.batch(
     sql
       .split(';')
@@ -82,7 +84,7 @@ async function generate(
   token: string = crypto.randomUUID(),
   addr = ip,
   config = env,
-  options?: { n: number; refs: string[]; headers: Record<string, string> },
+  options?: { n: number; refs: string[]; headers: Record<string, string>; prompt?: string },
 ) {
   const { n, refs, headers } = options ?? { n: 1, refs: [], headers: {} };
   const { cookie, data } = await session(addr);
@@ -95,7 +97,7 @@ async function generate(
       settings: {
         ...defaultSettings,
         mode: refs.length ? 'edit' : 'generate',
-        prompt: 'test',
+        prompt: options?.prompt ?? crypto.randomUUID(),
         n,
         stream: false,
         partial_images: 0,
@@ -219,6 +221,60 @@ async function complete() {
 const minute = 60_000;
 const hour = 60 * minute;
 const day = 24 * hour;
+
+function submitPrompt(prompt: string, addr: string, n: number, refs: string[] = []) {
+  return generate(crypto.randomUUID(), addr, env, { n, prompt, refs, headers: {} });
+}
+
+it('shares a trimmed prompt budget across IPs, generation and edits without charging other prompts', async () => {
+  const prompt = '画一杯蓝色的茶';
+  await consume(await submitPrompt('  ' + prompt + '\n', ip, 3));
+  await consume(await submitPrompt(prompt, '192.0.2.25', 1, ['one']));
+  for (let i = 0; i < 6; i++) {
+    const denied = await submitPrompt(prompt, '192.0.2.26', 1, ['two']);
+    expect(denied.status).toBe(429);
+    expect(await denied.text()).toContain('提示词');
+  }
+  expect(archive.reserve).toHaveBeenCalledTimes(2);
+  expect(archive.saveReference).toHaveBeenCalledOnce();
+  expect(await env.DB.prepare('SELECT count(*) FROM generation_hourly_rejections').first('count(*)')).toBe(0);
+  const limits = await env.DB.prepare('SELECT * FROM generation_limits').all();
+  expect(limits.results).toHaveLength(2);
+  expect(limits.results[0].prompt_hash).toMatch(/^[a-f0-9]{64}$/);
+  expect(limits.results[1].prompt_hash).toBe(limits.results[0].prompt_hash);
+  expect(JSON.stringify(limits.results)).not.toContain(prompt);
+  await consume(await submitPrompt(prompt + '！', '192.0.2.26', 3, ['two']));
+  now += minute;
+  await consume(await submitPrompt(prompt, ip, 3));
+});
+
+it('atomically admits only one competing three-image batch for the same prompt', async () => {
+  const rs = await Promise.all([submitPrompt('sky', ip, 3), submitPrompt('sky', '192.0.2.33', 3, ['x'])]);
+  expect(rs.map((r) => r.status).sort()).toEqual([200, 429]);
+  await Promise.all(rs.map((r) => r.text()));
+  expect(archive.reserve).toHaveBeenCalledOnce();
+  await consume(await submitPrompt('sky', '192.0.2.34', 1));
+});
+
+it.each([
+  [10, hour],
+  [20, day],
+])('enforces the rolling %i-image prompt limit across addresses', async (limit, window) => {
+  const count = Math.ceil(limit / 3);
+  const start = now;
+  for (let i = 0; i < count; i++) {
+    now = start + Math.floor((i * window) / count);
+    await consume(
+      await submitPrompt('repeat', '192.0.2.' + (i + 1), Math.min(3, limit - 3 * i), [String(i)]),
+    );
+  }
+  now = start + window - 1;
+  const response = await submitPrompt('repeat', '192.0.2.90', 1);
+  expect(response.status).toBe(429);
+  expect(await response.text()).toContain('提示词');
+  now++;
+  await consume(await submitPrompt('repeat', '192.0.2.90', 3));
+});
 
 async function fillHour() {
   for (let i = 0; i < 10; i++) {

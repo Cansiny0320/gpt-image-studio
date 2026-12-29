@@ -101,6 +101,7 @@ it('shares reference and output bytes across requests without merging slots or r
   const fetcher = vi.fn(async () => Response.json({ data: [{ b64_json: png.toString('base64') }] }));
   const cfg = {
     ...env,
+    GENERATION_PAUSED: 'false',
     APP_ORIGIN: origin,
     OPENAI_API_KEY: 'test',
     IMAGE_RELAY_ORIGIN: '',

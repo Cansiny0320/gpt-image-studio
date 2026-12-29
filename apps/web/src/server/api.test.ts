@@ -49,18 +49,36 @@ function upstream() {
   return vi.fn<typeof fetch>(async () => Response.json({ data: [{ b64_json: png }] }));
 }
 describe('API boundary', () => {
-  it('rejects generation while paused before contacting upstream or archiving', async () => {
-    const fetcher = upstream();
-    const a = archive();
+  it.each(['generate', 'edit'] as const)(
+    'rejects %s while paused before contacting upstream or archiving',
+    async (mode) => {
+      const fetcher = upstream();
+      const a = archive();
+      const response = await handleApi(
+        request(form(mode)),
+        { ...env, GENERATION_PAUSED: 'true' },
+        { fetcher, archive: a },
+      );
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ error: '图片生成和编辑服务已暂时关闭。' });
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(a.reserve).not.toHaveBeenCalled();
+    },
+  );
+
+  it('announces the temporary pause in the config without claiming the quota is exhausted', async () => {
     const response = await handleApi(
-      request(),
+      new Request(origin + '/api/rpc/config', {
+        method: 'POST',
+        headers: { origin, 'content-type': 'application/json' },
+        body: '{}',
+      }),
       { ...env, GENERATION_PAUSED: 'true' },
-      { fetcher, archive: a },
     );
-    expect(response.status).toBe(503);
-    expect(await response.json()).toEqual({ error: '图片生成额度已用完，服务暂时关闭。' });
-    expect(fetcher).not.toHaveBeenCalled();
-    expect(a.reserve).not.toHaveBeenCalled();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      json: { generationPauseReason: '图片生成和编辑服务已暂时关闭。' },
+    });
   });
 
   it('rejects a retired model from a stale client before archiving or calling upstream', async () => {

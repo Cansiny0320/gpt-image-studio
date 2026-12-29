@@ -12,7 +12,7 @@ import { authorizeGeneration, generationTimeout } from './generation-guard';
 import { generationSession } from './generation-session';
 
 function generationPauseReason(env: Env) {
-  return env.GENERATION_PAUSED === 'true' ? '图片生成额度已用完，服务暂时关闭。' : null;
+  return env.GENERATION_PAUSED === 'true' ? '图片生成和编辑服务已暂时关闭。' : null;
 }
 
 export const router = {
@@ -100,7 +100,7 @@ export async function handleApi(
       env,
       request,
       input.turnstileToken,
-      input.settings.n,
+      input.settings,
       input.files.images,
       deps.verifyFetcher ?? fetch,
       controller.signal,

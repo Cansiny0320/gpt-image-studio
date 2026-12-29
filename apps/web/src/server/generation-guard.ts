@@ -1,3 +1,4 @@
+import type { Settings } from '../lib/contract';
 import { PublicError } from './errors';
 import { referenceDigest } from './archive';
 import { generationSession } from './generation-session';
@@ -66,10 +67,12 @@ async function verifyTurnstile(
 }
 
 const imageLimits = { minute: 4, hour: 30, day: 100 };
-const referenceLimits = { minute: 4, hour: 10, day: 20 };
+const sharedLimits = { minute: 4, hour: 10, day: 20 };
 const minuteTotal = `coalesce(sum(image_count) FILTER (WHERE started_at > ?2 - ${minute}),0) + ?3`;
 const hourTotal = `coalesce(sum(image_count) FILTER (WHERE started_at > ?2 - ${hour}),0) + ?3`;
 const dayTotal = 'coalesce(sum(image_count),0) + ?3';
+const exceedsSharedLimit = `${dayTotal} > ${sharedLimits.day}
+  OR ${hourTotal} > ${sharedLimits.hour} OR ${minuteTotal} > ${sharedLimits.minute}`;
 
 const activeBan = `SELECT max(banned_until) FROM generation_hourly_rejections
   WHERE ip_hash = ?1 AND rejected_at > ?2 - ${week} AND banned_until > ?2`;
@@ -91,14 +94,17 @@ const limitReason = `
       SELECT 1 FROM generation_limit_references r
       JOIN generation_limits g ON g.reference_batch=r.batch_id
       WHERE r.sha256 IN (SELECT value FROM json_each(?4)) AND g.started_at > ?2 - ${day}
-      GROUP BY r.sha256 HAVING ${dayTotal} > ${referenceLimits.day}
-        OR ${hourTotal} > ${referenceLimits.hour} OR ${minuteTotal} > ${referenceLimits.minute}
+      GROUP BY r.sha256 HAVING ${exceedsSharedLimit}
     ) THEN 'reference'
+    WHEN EXISTS (
+      SELECT 1 FROM generation_limits WHERE prompt_hash = ?5 AND started_at > ?2 - ${day}
+      GROUP BY prompt_hash HAVING ${exceedsSharedLimit}
+    ) THEN 'prompt'
   END) AS reason FROM generation_limits WHERE ip_hash = ?1 AND started_at > ?2 - ${day}`;
 
 const recordHourlyRejection = `
   INSERT INTO generation_hourly_rejections (ip_hash, rejected_at, token_hash, banned_until)
-  SELECT ?1, ?2, ?5, (
+  SELECT ?1, ?2, ?6, (
     SELECT CASE WHEN count(*) FILTER (WHERE rejected_at > ?2 - ${retryWindow}) >= ${hourlyRetryLimit}
       THEN ?2 + CASE
         WHEN count(banned_until) >= 2 THEN ${week}
@@ -107,24 +113,26 @@ const recordHourlyRejection = `
       END
     END FROM generation_hourly_rejections WHERE ip_hash = ?1 AND rejected_at > ?2 - ${week}
   )
-  WHERE NOT EXISTS (SELECT 1 FROM generation_limits WHERE token_hash = ?5)
+  WHERE NOT EXISTS (SELECT 1 FROM generation_limits WHERE token_hash = ?6)
     AND (${limitReason}) = 'hour'
   ON CONFLICT(token_hash) DO NOTHING`;
 
+const sharedLimitMessage = `每分钟最多生成 ${sharedLimits.minute} 张、每小时 ${sharedLimits.hour} 张、每 24 小时 ${sharedLimits.day} 张，请减少张数或稍后再试。`;
 const messages = {
   busy: '当前 IP 已有任务正在生成，请等它完成后再试。',
   moderated: '连续多次未通过内容审核，请在最后一次审核失败 15 分钟后再试。',
   minute: `当前 IP 每分钟最多生成 ${imageLimits.minute} 张图片，请减少张数或稍后再试。`,
   hour: `当前 IP 每小时最多生成 ${imageLimits.hour} 张图片，请稍后再试。`,
   day: `当前 IP 每 24 小时最多生成 ${imageLimits.day} 张图片，请稍后再试。`,
-  reference: `同一张参考图每分钟最多生成 ${referenceLimits.minute} 张、每小时 ${referenceLimits.hour} 张、每 24 小时 ${referenceLimits.day} 张，请减少张数或稍后再试。`,
+  reference: `同一张参考图${sharedLimitMessage}`,
+  prompt: `相同提示词${sharedLimitMessage}`,
 };
 
 export async function authorizeGeneration(
   env: Env,
   request: Request,
   token: string | undefined,
-  imageCount: number,
+  settings: Pick<Settings, 'n' | 'prompt'>,
   references: File[],
   fetcher: typeof fetch,
   signal: AbortSignal,
@@ -136,24 +144,25 @@ export async function authorizeGeneration(
     throw new PublicError('请刷新页面并完成人机验证。', 403);
   const verifiedToken = await verifyTurnstile(env, ip, token, session, fetcher, signal);
   const hashes = [...new Set(await Promise.all(references.map(referenceDigest)))];
-  const [ipHash, tokenHash] = await Promise.all([
+  const [ipHash, tokenHash, promptHash] = await Promise.all([
     digest(`${env.OPENAI_API_KEY}:${ip}`),
     digest(verifiedToken),
+    digest(settings.prompt),
   ]);
   signal.throwIfAborted();
   const now = Date.now();
   const db = env.DB;
   const referenceList = JSON.stringify(hashes);
-  const limits = [ipHash, now, imageCount, referenceList];
+  const limits = [ipHash, now, settings.n, referenceList, promptHash];
   // A fresh batch ID prevents a rejected token replay from adding references to an earlier reservation.
   const batchId = hashes.length ? crypto.randomUUID() : null;
   const statements = [
     db.prepare('DELETE FROM generation_limits WHERE started_at <= ?').bind(now - day),
     db.prepare('DELETE FROM generation_hourly_rejections WHERE rejected_at <= ?').bind(now - week),
     db
-      .prepare(`INSERT INTO generation_limits (ip_hash,started_at,image_count,token_hash,reference_batch)
-      SELECT ?1,?2,?3,?5,?6 WHERE (${limitReason}) IS NULL
-      AND NOT EXISTS (SELECT 1 FROM generation_hourly_rejections WHERE token_hash = ?5)
+      .prepare(`INSERT INTO generation_limits (ip_hash,started_at,image_count,prompt_hash,token_hash,reference_batch)
+      SELECT ?1,?2,?3,?5,?6,?7 WHERE (${limitReason}) IS NULL
+      AND NOT EXISTS (SELECT 1 FROM generation_hourly_rejections WHERE token_hash = ?6)
       ON CONFLICT(token_hash) DO NOTHING`)
       .bind(...limits, tokenHash, batchId),
     db.prepare(recordHourlyRejection).bind(...limits, tokenHash),
